@@ -1,0 +1,752 @@
+﻿===== FILE: src/main/java/com/platform/controller/MediaController.java =====
+package com.platform.controller;
+
+import org.springframework.security.access.prepost.PreAuthorize;
+import org.springframework.validation.annotation.Validated;
+import jakarta.validation.constraints.Size;
+
+import com.platform.dto.response.MediaResponse;
+import com.platform.entity.Media;
+import com.platform.enums.MediaType;
+import com.platform.service.MediaService;
+
+import lombok.RequiredArgsConstructor;
+
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.http.HttpStatus;
+import org.springframework.web.bind.annotation.*;
+import org.springframework.web.multipart.MultipartFile;
+import org.springframework.web.server.ResponseStatusException;
+
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.util.List;
+import java.util.UUID;
+
+// Foto/video upload + delete endpoint'leri.
+// Åu an basit disk storage; Faz 2'de FileStorageService'e refactor edilecek.
+@RestController
+@RequestMapping("/api/media")
+@Validated
+@RequiredArgsConstructor
+public class MediaController {
+
+    private final MediaService mediaService;
+
+    @Value("${app.upload.dir:./uploads}")
+    private String uploadDir;
+
+    // GET /api/media/business/5 â€” bir iÅŸletmenin tÃ¼m medyalarÄ± (galeri sÄ±rasÄ±yla)
+    @GetMapping("/business/{businessId}")
+    public List<MediaResponse> listByBusiness(@PathVariable Long businessId) {
+        return mediaService.getByBusinessId(businessId).stream()
+                .map(MediaResponse::from)
+                .toList();
+    }
+
+    // POST /api/media/upload â€” multipart form data
+    // form fields: businessId, type (PHOTO/VIDEO), title (opsiyonel), file
+    @PreAuthorize("hasRole('ADMIN') or @vendorAuth.canEditBusiness(authentication, #businessId)")
+    @PostMapping("/upload")
+    @ResponseStatus(HttpStatus.CREATED)
+    public MediaResponse upload(
+            @RequestParam Long businessId,
+            @RequestParam MediaType type,
+            @RequestParam(required = false) @Size(max = 200) String title,
+            @RequestParam("file") MultipartFile file) {
+
+        if (file.isEmpty()) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Dosya boÅŸ");
+        }
+
+        validateFile(file, type);
+        String url = saveToDisk(file);
+
+        Media media = mediaService.add(businessId, type, url, title);
+        return MediaResponse.from(media);
+    }
+
+    // DELETE /api/media/12
+    @PreAuthorize("hasRole('ADMIN') or @vendorAuth.canDeleteMedia(authentication, #id)")
+    @DeleteMapping("/{id}")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    public void delete(@PathVariable Long id) {
+        mediaService.delete(id);
+    }
+
+    // ============================================================
+    // VALÄ°DASYON â€” DokÃ¼man 2.4: Foto max 5MB, video max 100MB
+    // ============================================================
+
+    private void validateFile(MultipartFile file, MediaType type) {
+        long maxSize = (type == MediaType.PHOTO)
+                ? 5 * 1024 * 1024L
+                : 100 * 1024 * 1024L;
+
+        if (file.getSize() > maxSize) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST,
+                    type == MediaType.PHOTO
+                            ? "Foto en fazla 5MB olabilir"
+                            : "Video en fazla 100MB olabilir");
+        }
+
+        String filename = file.getOriginalFilename();
+        if (filename == null) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Dosya adÄ± yok");
+        }
+
+        String lower = filename.toLowerCase();
+        boolean valid = (type == MediaType.PHOTO)
+                ? (lower.endsWith(".jpg") || lower.endsWith(".jpeg") || lower.endsWith(".png"))
+                : (lower.endsWith(".mp4") || lower.endsWith(".mov"));
+
+        if (!valid) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST,
+                    type == MediaType.PHOTO
+                            ? "Foto formatÄ±: .jpg / .jpeg / .png"
+                            : "Video formatÄ±: .mp4 / .mov");
+        }
+    }
+
+    // ============================================================
+    // STORAGE â€” Basit disk yazma (Faz 2'de S3'e geÃ§ilebilir)
+    // ============================================================
+
+    private String saveToDisk(MultipartFile file) {
+        try {
+            Path uploadPath = Paths.get(uploadDir).toAbsolutePath().normalize();
+            Files.createDirectories(uploadPath);
+
+            String original = file.getOriginalFilename();
+            String ext = original.substring(original.lastIndexOf('.'));
+            String uniqueName = UUID.randomUUID() + ext;
+
+            Path target = uploadPath.resolve(uniqueName);
+            Files.copy(file.getInputStream(), target);
+
+            return "/uploads/" + uniqueName;
+        } catch (IOException e) {
+            throw new ResponseStatusException(HttpStatus.INTERNAL_SERVER_ERROR,
+                    "Dosya kaydedilemedi: " + e.getMessage());
+        }
+    }
+}
+
+
+
+===== FILE: src/main/java/com/platform/service/MediaService.java =====
+package com.platform.service;
+
+import com.platform.entity.Business;
+import com.platform.entity.Media;
+import com.platform.enums.MediaType;
+import com.platform.repository.BusinessRepository;
+import com.platform.repository.MediaRepository;
+import lombok.RequiredArgsConstructor;
+import org.springframework.http.HttpStatus;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.web.server.ResponseStatusException;
+
+import java.util.List;
+
+// Foto/video kaydÄ± yÃ¶netimi.
+// AsÄ±l dosya yÃ¼kleme (FileStorageService) sonra gelecek; bu service sadece DB tarafÄ±.
+@Service
+@RequiredArgsConstructor
+@Transactional(readOnly = true)
+public class MediaService {
+
+    private final MediaRepository mediaRepository;
+    private final BusinessRepository businessRepository;
+
+    // ====== OKUMA ======
+
+    public List<Media> getByBusinessId(Long businessId) {
+        return mediaRepository.findByBusinessIdOrderByDisplayOrderAsc(businessId);
+    }
+
+    public List<Media> getByBusinessIdAndType(Long businessId, MediaType type) {
+        return mediaRepository.findByBusinessIdAndType(businessId, type);
+    }
+
+    // Eksik profil tespiti iÃ§in â€” videosu var mÄ±?
+    public long countVideosOf(Long businessId) {
+        return mediaRepository.countByBusinessIdAndType(businessId, MediaType.VIDEO);
+    }
+
+    // ====== YAZMA ======
+
+    @Transactional
+    public Media add(Long businessId, MediaType type, String url, String title) {
+        Business business = loadBusiness(businessId);
+
+        Media media = new Media();
+        media.setBusiness(business);
+        media.setType(type);
+        media.setUrl(url);
+        media.setTitle(title);
+        media.setDisplayOrder(0);
+
+        return mediaRepository.save(media);
+    }
+
+    @Transactional
+    public void delete(Long mediaId) {
+        Media media = mediaRepository.findById(mediaId)
+                .orElseThrow(() -> new ResponseStatusException(
+                        HttpStatus.NOT_FOUND, "Media bulunamadÄ±: id=" + mediaId));
+        mediaRepository.delete(media);
+    }
+
+    // Galeri sÄ±ralamasÄ±nÄ± gÃ¼ncelle
+    @Transactional
+    public Media updateOrder(Long mediaId, int newOrder) {
+        Media media = mediaRepository.findById(mediaId)
+                .orElseThrow(() -> new ResponseStatusException(
+                        HttpStatus.NOT_FOUND, "Media bulunamadÄ±: id=" + mediaId));
+        media.setDisplayOrder(newOrder);
+        return mediaRepository.save(media);
+    }
+
+    // ====== HELPER ======
+
+    private Business loadBusiness(Long businessId) {
+        return businessRepository.findById(businessId)
+                .orElseThrow(() -> new ResponseStatusException(
+                        HttpStatus.NOT_FOUND, "Ä°ÅŸletme bulunamadÄ±: id=" + businessId));
+    }
+}
+
+
+
+===== FILE: src/main/java/com/platform/entity/Media.java =====
+package com.platform.entity;
+
+import com.platform.enums.MediaType;
+import jakarta.persistence.*;
+import lombok.AllArgsConstructor;
+import lombok.Data;
+import lombok.NoArgsConstructor;
+
+import java.time.LocalDateTime;
+
+@Entity
+@Table(name = "media")
+@Data
+@NoArgsConstructor
+@AllArgsConstructor
+public class Media {
+
+    @Id
+    @GeneratedValue(strategy = GenerationType.IDENTITY)
+    private Long id;
+
+    @ManyToOne(fetch = FetchType.LAZY)
+    @JoinColumn(name = "business_id", nullable = false)
+    private Business business;
+
+    @Enumerated(EnumType.STRING)
+    @Column(nullable = false, length = 10)
+    private MediaType type;            // PHOTO veya VIDEO
+
+    @Column(nullable = false, length = 500)
+    private String url;                // Storage linki (S3 veya lokal)
+
+    @Column(length = 200)
+    private String title;              // Opsiyonel baÅŸlÄ±k
+
+    @Column(name = "display_order")
+    private Integer displayOrder = 0;  // Galeri sÄ±ralamasÄ±
+
+    @Column(name = "created_at", nullable = false, updatable = false)
+    private LocalDateTime createdAt;
+
+    @PrePersist
+    protected void onCreate() {
+        this.createdAt = LocalDateTime.now();
+    }
+}
+
+
+
+===== FILE: src/main/java/com/platform/repository/MediaRepository.java =====
+package com.platform.repository;
+
+import com.platform.entity.Media;
+import com.platform.enums.MediaType;
+import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.stereotype.Repository;
+
+import java.util.List;
+
+@Repository
+public interface MediaRepository extends JpaRepository<Media, Long> {
+
+    // Bir iÅŸletmenin tÃ¼m medyalarÄ± (galeri sÄ±rasÄ±na gÃ¶re)
+    List<Media> findByBusinessIdOrderByDisplayOrderAsc(Long businessId);
+
+    // Sadece foto VEYA sadece video
+    List<Media> findByBusinessIdAndType(Long businessId, MediaType type);
+
+    // Eksik profil kontrolÃ¼ iÃ§in â€” videosu var mÄ±?
+    long countByBusinessIdAndType(Long businessId, MediaType type);
+}
+
+
+
+===== FILE: src/main/java/com/platform/enums/MediaType.java =====
+package com.platform.enums;
+
+// Medya tÃ¼rÃ¼ (foto max 5MB, video max 100MB)
+public enum MediaType {
+    PHOTO,
+    VIDEO
+}
+
+
+
+===== FILE: src/main/java/com/platform/dto/response/MediaResponse.java =====
+package com.platform.dto.response;
+
+import com.platform.entity.Media;
+import com.platform.enums.MediaType;
+import lombok.AllArgsConstructor;
+import lombok.Data;
+import lombok.NoArgsConstructor;
+
+@Data
+@NoArgsConstructor
+@AllArgsConstructor
+public class MediaResponse {
+
+    private Long id;
+    private MediaType type;
+    private String url;
+    private String title;
+    private Integer displayOrder;
+
+    public static MediaResponse from(Media m) {
+        MediaResponse r = new MediaResponse();
+        r.setId(m.getId());
+        r.setType(m.getType());
+        r.setUrl(m.getUrl());
+        r.setTitle(m.getTitle());
+        r.setDisplayOrder(m.getDisplayOrder());
+        return r;
+    }
+}
+
+
+
+===== FILE: src/main/java/com/platform/dto/request/MediaUploadRequest.java =====
+package com.platform.dto.request;
+
+import com.platform.enums.MediaType;
+import jakarta.validation.constraints.NotNull;
+import jakarta.validation.constraints.Size;
+import lombok.Data;
+
+// Media yÃ¼kleme meta verisi â€” dosyanÄ±n kendisi MultipartFile olarak ayrÄ± gelir.
+@Data
+public class MediaUploadRequest {
+
+    @NotNull(message = "Medya tipi zorunlu (PHOTO / VIDEO)")
+    private MediaType type;
+
+    @Size(max = 200)
+    private String title;             // opsiyonel baÅŸlÄ±k
+
+    private Integer displayOrder;     // opsiyonel sÄ±ra (yoksa 0)
+}
+
+
+
+===== FILE: src/main/java/com/platform/config/SecurityConfig.java =====
+package com.platform.config;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.platform.dto.response.ErrorResponse;
+import com.platform.security.JwtFilter;
+import jakarta.servlet.http.HttpServletResponse;
+import lombok.RequiredArgsConstructor;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.http.HttpMethod;
+import org.springframework.http.MediaType;
+import org.springframework.security.config.annotation.method.configuration.EnableMethodSecurity;
+import org.springframework.security.config.annotation.web.builders.HttpSecurity;
+import org.springframework.security.config.annotation.web.configurers.AbstractHttpConfigurer;
+import org.springframework.security.config.http.SessionCreationPolicy;
+import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
+import org.springframework.security.crypto.password.PasswordEncoder;
+import org.springframework.security.web.AuthenticationEntryPoint;
+import org.springframework.security.web.SecurityFilterChain;
+import org.springframework.security.web.access.AccessDeniedHandler;
+import org.springframework.security.web.authentication.UsernamePasswordAuthenticationFilter;
+
+// FAZ 2 - DÄ°LÄ°M 3: GerÃ§ek gÃ¼venlik. Rol bazlÄ± endpoint koruma + JWT filter zincirde.
+@Configuration
+@RequiredArgsConstructor
+@EnableMethodSecurity
+public class SecurityConfig {
+
+    private final JwtFilter jwtFilter;
+
+    @Bean
+    public PasswordEncoder passwordEncoder() {
+        return new BCryptPasswordEncoder();
+    }
+
+    @Bean
+    public AuthenticationEntryPoint authenticationEntryPoint(ObjectMapper mapper) {
+        return (req, res, ex) -> {
+            res.setStatus(HttpServletResponse.SC_UNAUTHORIZED);
+            res.setContentType(MediaType.APPLICATION_JSON_VALUE);
+            res.setCharacterEncoding("UTF-8");
+
+            res.getWriter().write(mapper.writeValueAsString(
+                    ErrorResponse.of(401, "GiriÅŸ yapmanÄ±z gerekiyor")
+            ));
+        };
+    }
+
+    @Bean
+    public AccessDeniedHandler accessDeniedHandler(ObjectMapper mapper) {
+        return (req, res, ex) -> {
+            res.setStatus(HttpServletResponse.SC_FORBIDDEN);
+            res.setContentType(MediaType.APPLICATION_JSON_VALUE);
+            res.setCharacterEncoding("UTF-8");
+
+            res.getWriter().write(mapper.writeValueAsString(
+                    ErrorResponse.of(403, "Bu iÅŸlem iÃ§in yetkiniz yok")
+            ));
+        };
+    }
+
+    @Bean
+    public SecurityFilterChain securityFilterChain(
+            HttpSecurity http,
+            AuthenticationEntryPoint authEntryPoint,
+            AccessDeniedHandler accessDeniedHandler
+    ) throws Exception {
+
+        http
+            .csrf(AbstractHttpConfigurer::disable)
+            .sessionManagement(s -> s.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
+            .formLogin(AbstractHttpConfigurer::disable)
+            .httpBasic(AbstractHttpConfigurer::disable)
+
+            .exceptionHandling(ex -> ex
+                .authenticationEntryPoint(authEntryPoint)
+                .accessDeniedHandler(accessDeniedHandler)
+            )
+
+            .authorizeHttpRequests(auth -> auth
+
+                // ============ HERKESE AÃ‡IK ============
+                .requestMatchers("/api/auth/**").permitAll()
+                .requestMatchers(HttpMethod.GET, "/api/businesses/**").permitAll()
+                .requestMatchers(HttpMethod.GET, "/api/categories/**").permitAll()
+                .requestMatchers(HttpMethod.GET, "/api/cities/**").permitAll()
+                .requestMatchers(HttpMethod.GET, "/api/availability/**").permitAll()
+                .requestMatchers(HttpMethod.GET, "/api/media/**").permitAll()
+                .requestMatchers(HttpMethod.GET, "/api/prices/**").permitAll()
+                .requestMatchers(HttpMethod.GET, "/api/service-types/**").permitAll()
+                .requestMatchers("/uploads/**").permitAll()
+                .requestMatchers("/error").permitAll()
+                .requestMatchers("/swagger-ui/**", "/v3/api-docs/**").permitAll()
+
+                // ============ SADECE ADMIN ============
+                .requestMatchers("/api/admin/**").hasRole("ADMIN")
+                .requestMatchers(HttpMethod.POST, "/api/businesses").hasRole("ADMIN")
+                .requestMatchers(HttpMethod.DELETE, "/api/businesses/**").hasRole("ADMIN")
+                .requestMatchers(HttpMethod.PATCH, "/api/businesses/**").hasRole("ADMIN")
+
+                // ============ ADMIN VEYA VENDOR ============
+                .requestMatchers("/api/media/upload").hasAnyRole("ADMIN", "VENDOR")
+                .requestMatchers(HttpMethod.DELETE, "/api/media/**").hasAnyRole("ADMIN", "VENDOR")
+                .requestMatchers(HttpMethod.PUT, "/api/businesses/**").hasAnyRole("ADMIN", "VENDOR")
+                .requestMatchers(HttpMethod.PUT, "/api/availability/**").hasAnyRole("ADMIN", "VENDOR")
+                .requestMatchers(HttpMethod.PUT, "/api/prices/**").hasAnyRole("ADMIN", "VENDOR")
+                .requestMatchers(HttpMethod.POST, "/api/service-types/**").hasAnyRole("ADMIN", "VENDOR")
+                .requestMatchers(HttpMethod.PUT, "/api/service-types/**").hasAnyRole("ADMIN", "VENDOR")
+                .requestMatchers(HttpMethod.DELETE, "/api/service-types/**").hasAnyRole("ADMIN", "VENDOR")
+
+                // ============ SADECE VENDOR ============
+                .requestMatchers("/api/vendor/**").hasRole("VENDOR")
+
+                // ============ KALAN HER ÅEY ============
+                .anyRequest().authenticated()
+            )
+
+            .addFilterBefore(jwtFilter, UsernamePasswordAuthenticationFilter.class);
+
+        return http.build();
+    }
+}
+
+
+
+===== FILE: src/main/java/com/platform/config/CorsConfig.java =====
+package com.platform.config;
+
+import org.springframework.boot.web.servlet.FilterRegistrationBean;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.core.Ordered;
+import org.springframework.lang.NonNull;
+import org.springframework.web.cors.CorsConfiguration;
+import org.springframework.web.cors.UrlBasedCorsConfigurationSource;
+import org.springframework.web.filter.CorsFilter;
+import org.springframework.web.servlet.config.annotation.ResourceHandlerRegistry;
+import org.springframework.web.servlet.config.annotation.WebMvcConfigurer;
+
+import java.util.List;
+
+/**
+ * CORS + statik kaynak (uploads) konfigÃ¼rasyonu.
+ *
+ * NOT: Spring Security devrede olduÄŸu iÃ§in CORS'u WebMvcConfigurer.addCorsMappings()
+ * ile deÄŸil, FilterRegistrationBean ile HIGHEST_PRECEDENCE'te kaydediyoruz.
+ * BÃ¶ylece OPTIONS preflight istekleri JwtFilter'a takÄ±lmadan geÃ§er.
+ */
+@Configuration
+public class CorsConfig implements WebMvcConfigurer {
+
+    // ---------- CORS ----------
+    // Spring Security filter chain'inden Ã–NCE Ã§alÄ±ÅŸan bir CORS filter ekliyoruz.
+    // Frontend (Vite/CRA) backend'e localhost:8080'den istek atabilsin diye.
+    @Bean
+    public FilterRegistrationBean<CorsFilter> corsFilter() {
+        CorsConfiguration config = new CorsConfiguration();
+
+        // GeliÅŸtirme: localhost'un her portundan kabul et (Vite, CRA, vb.)
+        config.setAllowedOriginPatterns(List.of(
+                "http://localhost:*",
+                "http://127.0.0.1:*"
+        ));
+
+        config.setAllowedMethods(List.of("GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"));
+        config.setAllowedHeaders(List.of("*"));
+        config.setExposedHeaders(List.of("Authorization"));
+        config.setAllowCredentials(true);
+        config.setMaxAge(3600L);
+
+        UrlBasedCorsConfigurationSource source = new UrlBasedCorsConfigurationSource();
+        source.registerCorsConfiguration("/**", config);
+
+        FilterRegistrationBean<CorsFilter> bean = new FilterRegistrationBean<>(new CorsFilter(source));
+        bean.setOrder(Ordered.HIGHEST_PRECEDENCE);
+        return bean;
+    }
+
+    // ---------- Statik kaynaklar ----------
+    // /uploads/abc.jpg URL'i ./uploads/abc.jpg dosyasÄ±na eÅŸlenir.
+    // Frontend galeri/thumbnail gÃ¶rsellerini bu URL'den Ã§eker.
+    @Override
+    public void addResourceHandlers(@NonNull ResourceHandlerRegistry registry) {
+        registry.addResourceHandler("/uploads/**")
+                .addResourceLocations("file:./uploads/");
+    }
+}
+
+
+
+===== FILE: src/main/resources/application.properties =====
+# ==============================================================
+# DUGUN PLATFORMU - application.properties
+# GeliÅŸtirme ortamÄ± iÃ§in.
+# Production'da application-prod.properties devreye girer.
+# Åifre ve JWT secret ileride environment variable'a alÄ±nacak.
+# ==============================================================
+
+# ---------------- Genel ----------------
+spring.application.name=dugun-platform-backend
+server.port=8080
+
+# ---------------- DataSource (PostgreSQL 18 - port 5433) ----------------
+spring.datasource.url=jdbc:postgresql://localhost:5433/dugun_platform_db
+spring.datasource.username=postgres
+spring.datasource.password=REDACTED
+spring.datasource.driver-class-name=org.postgresql.Driver
+
+# ---------------- JPA / Hibernate ----------------
+# ddl-auto=update : entity deÄŸiÅŸtikÃ§e tabloyu otomatik gÃ¼nceller, veriyi silmez
+# Production'da: validate (sadece doÄŸrula, dokunma)
+spring.jpa.database-platform=org.hibernate.dialect.PostgreSQLDialect
+spring.jpa.hibernate.ddl-auto=update
+spring.jpa.show-sql=true
+spring.jpa.properties.hibernate.format_sql=true
+
+# ---------------- File Upload Limits ----------------
+# TasarÄ±m dokÃ¼manÄ±na gÃ¶re: foto max 5MB, video max 100MB
+spring.servlet.multipart.max-file-size=100MB
+spring.servlet.multipart.max-request-size=100MB
+
+# ---------------- File Storage (ileride MediaService kullanacak) ----------------
+app.file.upload-dir=./uploads
+
+# ---------------- JWT (Faz 2'de Spring Security ile aktif olacak) ----------------
+# Production'da JWT_SECRET env variable'dan okunur.
+# AÅŸaÄŸÄ±daki sadece geliÅŸtirme iÃ§in fallback. Asla production'a atÄ±lmaz.
+jwt.secret=${JWT_SECRET:bXktdmVyeS1zZWNyZXQta2V5LWZvci1kdWd1bi1wbGF0Zm9ybS0yMDI2LWRldi1lbnY=}
+jwt.expiration-ms=86400000
+
+# ---------------- Logging ----------------
+logging.level.com.platform=DEBUG
+logging.level.org.hibernate.SQL=DEBUG
+
+
+
+# Upload dizini â€” proje kÃ¶kÃ¼nde 'uploads/' klasÃ¶rÃ¼ oluÅŸur (.gitignore'a eklemeyi unutma!)
+app.upload.dir=./uploads
+
+# JWT â€” secret en az 32 karakter olmalÄ± (HS256 algoritmasÄ± iÃ§in)
+# Production'da bu deÄŸer environment variable'dan gelmeli, GitHub'a atilmamali!
+app.jwt.secret=DEGISTIRIN_BU_KESINLIKLE_DEMO_SECRET_EN_AZ_32_KARAKTER_OLMALI_2026
+app.jwt.expiration=86400000
+
+# UTF-8 zorunluluk
+server.servlet.encoding.charset=UTF-8
+server.servlet.encoding.force=true
+server.servlet.encoding.enabled=true
+
+# PostgreSQL connection encoding (her baÄŸlantÄ±da UTF-8 ayarla)
+spring.datasource.hikari.connection-init-sql=SET client_encoding TO 'UTF8'
+
+# Dosya yÃ¼kleme limitleri (multipart)
+spring.servlet.multipart.enabled=true
+
+spring.servlet.multipart.file-size-threshold=2KB
+
+# Tomcat connection timeout (bÃ¼yÃ¼k dosyalar iÃ§in)
+server.tomcat.max-swallow-size=100MB
+server.tomcat.connection-timeout=120000
+
+
+
+===== FILE: pom.xml =====
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+
+    <modelVersion>4.0.0</modelVersion>
+
+    <parent>
+        <groupId>org.springframework.boot</groupId>
+        <artifactId>spring-boot-starter-parent</artifactId>
+        <version>3.5.14</version>
+        <relativePath/>
+    </parent>
+
+    <groupId>com.platform</groupId>
+    <artifactId>backend</artifactId>
+    <version>0.0.1-SNAPSHOT</version>
+    <name>dugun-platform-backend</name>
+
+    <properties>
+        <java.version>21</java.version>
+        <jjwt.version>0.12.6</jjwt.version>
+    </properties>
+
+    <dependencies>
+
+        <!-- Web -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-web</artifactId>
+        </dependency>
+
+        <!-- JPA -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-data-jpa</artifactId>
+        </dependency>
+
+        <!-- Security -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-security</artifactId>
+        </dependency>
+
+        <!-- Validation -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-validation</artifactId>
+        </dependency>
+
+        <!-- PostgreSQL -->
+        <dependency>
+            <groupId>org.postgresql</groupId>
+            <artifactId>postgresql</artifactId>
+            <scope>runtime</scope>
+        </dependency>
+
+        <!-- JWT -->
+        <dependency>
+            <groupId>io.jsonwebtoken</groupId>
+            <artifactId>jjwt-api</artifactId>
+            <version>${jjwt.version}</version>
+        </dependency>
+
+        <dependency>
+            <groupId>io.jsonwebtoken</groupId>
+            <artifactId>jjwt-impl</artifactId>
+            <version>${jjwt.version}</version>
+            <scope>runtime</scope>
+        </dependency>
+
+        <dependency>
+            <groupId>io.jsonwebtoken</groupId>
+            <artifactId>jjwt-jackson</artifactId>
+            <version>${jjwt.version}</version>
+            <scope>runtime</scope>
+        </dependency>
+
+        <!-- DevTools -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-devtools</artifactId>
+            <scope>runtime</scope>
+            <optional>true</optional>
+        </dependency>
+
+        <!-- Lombok -->
+        <dependency>
+            <groupId>org.projectlombok</groupId>
+            <artifactId>lombok</artifactId>
+            <optional>true</optional>
+        </dependency>
+
+        <!-- Test -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-test</artifactId>
+            <scope>test</scope>
+        </dependency>
+
+        <dependency>
+            <groupId>org.springframework.security</groupId>
+            <artifactId>spring-security-test</artifactId>
+            <scope>test</scope>
+        </dependency>
+
+    </dependencies>
+
+    <build>
+        <plugins>
+            <plugin>
+                <groupId>org.springframework.boot</groupId>
+                <artifactId>spring-boot-maven-plugin</artifactId>
+            </plugin>
+        </plugins>
+    </build>
+
+</project>
+
+
+

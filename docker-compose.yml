@@ -1,0 +1,64 @@
+# docker-compose.yml
+#
+# Production-ready örnek.
+# Named volume "media_data" container restart/rebuild'de korunur.
+#
+# Kullanım:
+#   docker-compose up -d
+#   docker-compose logs -f backend
+
+version: "3.9"
+
+services:
+
+  backend:
+    image: your-registry/dugun-platform-backend:latest
+    # veya build: . (local build için)
+    ports:
+      - "8080:8080"
+    environment:
+      SPRING_PROFILES_ACTIVE: prod
+      DB_URL: jdbc:postgresql://db:5432/dugun_platform_db
+      DB_USERNAME: postgres
+      DB_PASSWORD: ${DB_PASSWORD}          # .env dosyasından veya secret'tan gelir
+      JWT_SECRET: ${JWT_SECRET}
+      APP_STORAGE_UPLOAD_DIR: /var/data/uploads
+      APP_STORAGE_BASE_URL: https://yourdomain.com/uploads
+    volumes:
+      # named volume — container silinse de dosyalar korunur
+      - media_data:/var/data/uploads
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: unless-stopped
+
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: dugun_platform_db
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  # Opsiyonel: Nginx reverse proxy (statik dosyaları doğrudan serv et)
+  # nginx:
+  #   image: nginx:alpine
+  #   ports:
+  #     - "80:80"
+  #     - "443:443"
+  #   volumes:
+  #     - media_data:/var/data/uploads:ro   # backend ile aynı volume, read-only
+  #     - ./nginx.conf:/etc/nginx/nginx.conf:ro
+  #   depends_on:
+  #     - backend
+
+volumes:
+  media_data:    # Upload dosyaları — kalıcı
+  postgres_data: # DB verisi — kalıcı

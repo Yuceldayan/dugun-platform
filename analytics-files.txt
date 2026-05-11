@@ -1,0 +1,1029 @@
+﻿
+====================================================
+FILE: backend\src\main\java\com\platform\entity\Business.java
+====================================================
+
+package com.platform.entity;
+
+import com.platform.enums.BusinessStatus;
+import jakarta.persistence.*;
+import lombok.AllArgsConstructor;
+import lombok.Data;
+import lombok.NoArgsConstructor;
+
+import java.time.LocalDateTime;
+
+// İşletme tablosu — projenin merkez entity'si.
+// Yan ilişkiler (Media, PriceInfo, ServiceType, Availability) sonraki chunk'ta eklenecek.
+@Entity
+@Table(name = "businesses")
+@Data
+@NoArgsConstructor
+@AllArgsConstructor
+public class Business {
+
+    @Id
+    @GeneratedValue(strategy = GenerationType.IDENTITY)
+    private Long id;
+
+    // ---------- Temel Bilgiler ----------
+    @Column(nullable = false, length = 100)
+    private String name;            // İşletme adı
+
+    @Column(length = 2000)
+    private String description;     // 2-3 cümle açıklama (zorunlu, validasyon service'te)
+
+    @Column(length = 20)
+    private String phone;           // Telefon
+
+    @Column(length = 20)
+    private String whatsapp;        // WhatsApp numarası (yoksa phone ile aynı)
+
+    @Column(length = 100)
+    private String email;           // Opsiyonel
+
+    @Column(name = "thumbnail_url", length = 500)
+    private String thumbnailUrl;    // Kartta gösterilecek ana görsel
+
+    // ---------- Fiyat ----------
+    @Column(name = "min_price")
+    private Integer minPrice;       // TL — min fiyat aralığı
+
+    @Column(name = "max_price")
+    private Integer maxPrice;       // TL — max fiyat aralığı
+
+    // ---------- Durum ----------
+    @Enumerated(EnumType.STRING)
+    @Column(nullable = false, length = 20)
+    private BusinessStatus status = BusinessStatus.PASSIVE;
+    // Yeni eklenen işletme PASSIVE olarak başlar; admin onaylayınca ACTIVE.
+
+    // ---------- İlişkiler ----------
+    @ManyToOne(fetch = FetchType.LAZY)
+    @JoinColumn(name = "category_id", nullable = false)
+    private Category category;
+
+    @ManyToOne(fetch = FetchType.LAZY)
+    @JoinColumn(name = "city_id", nullable = false)
+    private City city;
+
+    // ---------- Tarih Damgaları ----------
+    @Column(name = "created_at", nullable = false, updatable = false)
+    private LocalDateTime createdAt;
+
+    @Column(name = "updated_at")
+    private LocalDateTime updatedAt;
+
+    // JPA hook'ları — kayıt oluşurken/güncellenirken otomatik tarih atar
+    @PrePersist
+    protected void onCreate() {
+        this.createdAt = LocalDateTime.now();
+        this.updatedAt = LocalDateTime.now();
+        if (this.status == null) {
+            this.status = BusinessStatus.PASSIVE;
+        }
+    }
+
+    @PreUpdate
+    protected void onUpdate() {
+        this.updatedAt = LocalDateTime.now();
+    }
+}
+
+
+====================================================
+FILE: backend\src\main\java\com\platform\controller\BusinessController.java
+====================================================
+
+package com.platform.controller;
+
+import com.platform.dto.request.BusinessCreateRequest;
+import com.platform.dto.request.BusinessUpdateRequest;
+import com.platform.dto.response.AvailabilityResponse;
+import com.platform.dto.response.BusinessDetailResponse;
+import com.platform.dto.response.BusinessResponse;
+import com.platform.dto.response.MediaResponse;
+import com.platform.dto.response.PagedResponse;
+import com.platform.dto.response.PriceInfoResponse;
+import com.platform.dto.response.ServiceTypeResponse;
+import com.platform.entity.Business;
+import com.platform.entity.Category;
+import com.platform.entity.City;
+import com.platform.enums.BusinessStatus;
+import com.platform.enums.CategoryType;
+import com.platform.repository.CategoryRepository;
+import com.platform.repository.CityRepository;
+import com.platform.repository.PriceInfoRepository;
+import com.platform.repository.ServiceTypeRepository;
+import com.platform.service.AvailabilityService;
+import com.platform.service.BusinessService;
+import com.platform.service.MediaService;
+import jakarta.validation.Valid;
+import lombok.RequiredArgsConstructor;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.data.domain.Page;
+import org.springframework.data.domain.Pageable;
+import org.springframework.http.HttpStatus;
+import org.springframework.security.access.prepost.PreAuthorize;
+import org.springframework.web.bind.annotation.*;
+import org.springframework.web.server.ResponseStatusException;
+
+import java.util.List;
+
+@RestController
+@RequestMapping("/api/businesses")
+@RequiredArgsConstructor
+public class BusinessController {
+
+    private final BusinessService businessService;
+    private final MediaService mediaService;
+    private final AvailabilityService availabilityService;
+    private final CategoryRepository categoryRepository;
+    private final CityRepository cityRepository;
+    private final PriceInfoRepository priceInfoRepository;
+    private final ServiceTypeRepository serviceTypeRepository;
+
+    @Value("${app.storage.base-url:http://localhost:8080/uploads}")
+    private String storageBaseUrl;
+
+    // ── Listeleme ──────────────────────────────────────────────────────────────
+
+    @GetMapping
+    public PagedResponse<BusinessResponse> list(
+            @RequestParam(required = false) CategoryType category,
+            @RequestParam(required = false) Long cityId,
+            @RequestParam(required = false, defaultValue = "false") boolean all,
+            Pageable pageable) {
+
+        Page<Business> page;
+
+        if (all) {
+            page = businessService.getAllPaged(pageable);
+        } else if (category != null && cityId != null) {
+            page = businessService.getByCategoryAndCity(category, cityId, pageable);
+        } else if (category != null) {
+            page = businessService.getByCategory(category, pageable);
+        } else {
+            page = businessService.getActive(pageable);
+        }
+
+        // storageBaseUrl her karta geçiliyor — thumbnailUrl tutarlı tam URL olarak gelir
+        return PagedResponse.from(page, b -> BusinessResponse.from(b, storageBaseUrl));
+    }
+
+    @GetMapping("/featured")
+    public List<BusinessResponse> featured() {
+        return businessService.getFeatured().stream()
+                .map(b -> BusinessResponse.from(b, storageBaseUrl))
+                .toList();
+    }
+
+    // ── Detay ──────────────────────────────────────────────────────────────────
+
+    @GetMapping("/{id}")
+    public BusinessDetailResponse detail(@PathVariable Long id) {
+        Business business = businessService.getById(id);
+        BusinessDetailResponse response = BusinessDetailResponse.from(business);
+
+        // thumbnailUrl'i tam URL'e çevir (liste endpoint'iyle tutarlı olsun)
+        response.setThumbnailUrl(
+                BusinessResponse.buildUrl(business.getThumbnailUrl(), storageBaseUrl)
+        );
+
+        // Media listesi — her item tam URL ile
+        response.setMedia(
+                mediaService.getByBusinessId(id).stream()
+                        .map(media -> MediaResponse.from(media, buildUrl(media.getUrl())))
+                        .toList()
+        );
+
+        priceInfoRepository.findByBusinessId(id)
+                .map(PriceInfoResponse::from)
+                .ifPresent(response::setPriceInfo);
+
+        response.setAvailability(
+                AvailabilityResponse.from(availabilityService.getOrCreate(id))
+        );
+
+        response.setServiceTypes(
+                serviceTypeRepository.findByBusinessIdOrderByDisplayOrderAsc(id).stream()
+                        .map(ServiceTypeResponse::from)
+                        .toList()
+        );
+
+        return response;
+    }
+
+    // ── CRUD ───────────────────────────────────────────────────────────────────
+
+    @PostMapping
+    @ResponseStatus(HttpStatus.CREATED)
+    public BusinessResponse create(@Valid @RequestBody BusinessCreateRequest request) {
+        Business business = new Business();
+        applyCreate(business, request);
+        return BusinessResponse.from(businessService.save(business), storageBaseUrl);
+    }
+
+    @PreAuthorize("hasRole('ADMIN') or @vendorAuth.canEditBusiness(authentication, #id)")
+    @PutMapping("/{id}")
+    public BusinessResponse update(
+            @PathVariable Long id,
+            @Valid @RequestBody BusinessUpdateRequest request) {
+
+        Business business = businessService.getById(id);
+        applyUpdate(business, request);
+        return BusinessResponse.from(businessService.save(business), storageBaseUrl);
+    }
+
+    @PatchMapping("/{id}/status")
+    public BusinessResponse changeStatus(
+            @PathVariable Long id,
+            @RequestParam BusinessStatus status) {
+
+        return BusinessResponse.from(businessService.changeStatus(id, status), storageBaseUrl);
+    }
+
+    @DeleteMapping("/{id}")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    public void delete(@PathVariable Long id) {
+        businessService.delete(id);
+    }
+
+    // ── Private helpers ────────────────────────────────────────────────────────
+
+    private void applyCreate(Business b, BusinessCreateRequest req) {
+        b.setName(req.getName());
+        b.setDescription(req.getDescription());
+        b.setPhone(req.getPhone());
+        b.setWhatsapp(req.getWhatsapp());
+        b.setEmail(req.getEmail());
+        b.setThumbnailUrl(req.getThumbnailUrl());
+        b.setMinPrice(req.getMinPrice());
+        b.setMaxPrice(req.getMaxPrice());
+        b.setCategory(loadCategory(req.getCategory()));
+        b.setCity(loadCity(req.getCityId()));
+    }
+
+    private void applyUpdate(Business b, BusinessUpdateRequest req) {
+        if (req.getName() != null)         b.setName(req.getName());
+        if (req.getDescription() != null)  b.setDescription(req.getDescription());
+        if (req.getPhone() != null)        b.setPhone(req.getPhone());
+        if (req.getWhatsapp() != null)     b.setWhatsapp(req.getWhatsapp());
+        if (req.getEmail() != null)        b.setEmail(req.getEmail());
+        if (req.getThumbnailUrl() != null) b.setThumbnailUrl(req.getThumbnailUrl());
+        if (req.getMinPrice() != null)     b.setMinPrice(req.getMinPrice());
+        if (req.getMaxPrice() != null)     b.setMaxPrice(req.getMaxPrice());
+        if (req.getCategory() != null)     b.setCategory(loadCategory(req.getCategory()));
+        if (req.getCityId() != null)       b.setCity(loadCity(req.getCityId()));
+    }
+
+    private Category loadCategory(CategoryType type) {
+        return categoryRepository.findByType(type)
+                .orElseThrow(() -> new ResponseStatusException(
+                        HttpStatus.NOT_FOUND, "Kategori bulunamadı: " + type));
+    }
+
+    private City loadCity(Long cityId) {
+        return cityRepository.findById(cityId)
+                .orElseThrow(() -> new ResponseStatusException(
+                        HttpStatus.NOT_FOUND, "Şehir bulunamadı: id=" + cityId));
+    }
+
+    /**
+     * Media filename → tam URL.
+     * BusinessResponse.buildUrl() ile aynı mantık; burada media nesneleri için kullanılır.
+     */
+    private String buildUrl(String filename) {
+        return BusinessResponse.buildUrl(filename, storageBaseUrl);
+    }
+}
+
+
+====================================================
+FILE: backend\src\main\java\com\platform\controller\VendorController.java
+====================================================
+
+package com.platform.controller;
+
+import com.platform.dto.request.AvailabilityUpdateRequest;
+import com.platform.dto.request.BusinessUpdateRequest;
+import com.platform.dto.response.AvailabilityResponse;
+import com.platform.dto.response.BusinessDetailResponse;
+import com.platform.dto.response.BusinessResponse;
+import com.platform.dto.response.MediaResponse;
+import com.platform.dto.response.PriceInfoResponse;
+import com.platform.dto.response.ServiceTypeResponse;
+import com.platform.entity.Business;
+import com.platform.entity.User;
+import com.platform.repository.PriceInfoRepository;
+import com.platform.repository.ServiceTypeRepository;
+import com.platform.repository.UserRepository;
+import com.platform.service.AvailabilityService;
+import com.platform.service.BusinessService;
+import com.platform.service.MediaService;
+import jakarta.validation.Valid;
+import lombok.RequiredArgsConstructor;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.http.HttpStatus;
+import org.springframework.security.access.prepost.PreAuthorize;
+import org.springframework.security.core.Authentication;
+import org.springframework.web.bind.annotation.*;
+import org.springframework.web.server.ResponseStatusException;
+
+@RestController
+@RequestMapping("/api/vendor")
+@RequiredArgsConstructor
+@PreAuthorize("hasRole('VENDOR')")
+public class VendorController {
+
+    private final UserRepository userRepository;
+    private final BusinessService businessService;
+    private final MediaService mediaService;
+    private final AvailabilityService availabilityService;
+    private final PriceInfoRepository priceInfoRepository;
+    private final ServiceTypeRepository serviceTypeRepository;
+
+    @Value("${app.storage.base-url:http://localhost:8080/uploads}")
+    private String storageBaseUrl;
+
+    @GetMapping("/me")
+    public BusinessDetailResponse me(Authentication auth) {
+        Business business = ownBusiness(auth);
+        BusinessDetailResponse response = BusinessDetailResponse.from(business);
+
+        // thumbnailUrl'i tam URL'e çevir (BusinessController ile tutarlı)
+        response.setThumbnailUrl(
+                BusinessResponse.buildUrl(business.getThumbnailUrl(), storageBaseUrl)
+        );
+
+        response.setMedia(
+                mediaService.getByBusinessId(business.getId()).stream()
+                        .map(media -> MediaResponse.from(media, buildUrl(media.getUrl())))
+                        .toList()
+        );
+
+        priceInfoRepository.findByBusinessId(business.getId())
+                .map(PriceInfoResponse::from)
+                .ifPresent(response::setPriceInfo);
+
+        response.setAvailability(
+                AvailabilityResponse.from(
+                        availabilityService.getOrCreate(business.getId())
+                )
+        );
+
+        response.setServiceTypes(
+                serviceTypeRepository.findByBusinessIdOrderByDisplayOrderAsc(business.getId())
+                        .stream()
+                        .map(ServiceTypeResponse::from)
+                        .toList()
+        );
+
+        return response;
+    }
+
+    @PutMapping("/me")
+    public BusinessResponse updateMe(
+            Authentication auth,
+            @Valid @RequestBody BusinessUpdateRequest request) {
+
+        Business business = ownBusiness(auth);
+        applyUpdate(business, request);
+        // storageBaseUrl ikinci parametre olarak geçiliyor
+        return BusinessResponse.from(businessService.save(business), storageBaseUrl);
+    }
+
+    @PutMapping("/availability")
+    public AvailabilityResponse updateAvailability(
+            Authentication auth,
+            @Valid @RequestBody AvailabilityUpdateRequest request) {
+
+        Long businessId = ownBusiness(auth).getId();
+
+        availabilityService.setStatus(businessId, request.getStatus());
+
+        if (request.getBusyDates() != null) {
+            return AvailabilityResponse.from(
+                    availabilityService.setBusyDates(businessId, request.getBusyDates())
+            );
+        }
+
+        return AvailabilityResponse.from(availabilityService.getOrCreate(businessId));
+    }
+
+    // ── Private helpers ────────────────────────────────────────────────────────
+
+    private Business ownBusiness(Authentication auth) {
+        User user = userRepository.findByEmail(auth.getName())
+                .orElseThrow(() -> new ResponseStatusException(
+                        HttpStatus.UNAUTHORIZED, "Kullanıcı bulunamadı"
+                ));
+
+        if (user.getBusinessId() == null) {
+            throw new ResponseStatusException(
+                    HttpStatus.NOT_FOUND,
+                    "Bu vendor henüz bir işletmeye bağlı değil. Yöneticinize başvurun."
+            );
+        }
+
+        return businessService.getById(user.getBusinessId());
+    }
+
+    private void applyUpdate(Business b, BusinessUpdateRequest req) {
+        if (req.getName() != null)         b.setName(req.getName());
+        if (req.getDescription() != null)  b.setDescription(req.getDescription());
+        if (req.getPhone() != null)        b.setPhone(req.getPhone());
+        if (req.getWhatsapp() != null)     b.setWhatsapp(req.getWhatsapp());
+        if (req.getEmail() != null)        b.setEmail(req.getEmail());
+        if (req.getThumbnailUrl() != null) b.setThumbnailUrl(req.getThumbnailUrl());
+        if (req.getMinPrice() != null)     b.setMinPrice(req.getMinPrice());
+        if (req.getMaxPrice() != null)     b.setMaxPrice(req.getMaxPrice());
+    }
+
+    /**
+     * Media filename → tam URL.
+     * BusinessResponse.buildUrl() üzerinden çalışır — tek kaynak.
+     */
+    private String buildUrl(String filename) {
+        return BusinessResponse.buildUrl(filename, storageBaseUrl);
+    }
+}
+
+
+====================================================
+FILE: backend\src\main\java\com\platform\config\SecurityConfig.java
+====================================================
+
+package com.platform.config;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.platform.dto.response.ErrorResponse;
+import com.platform.security.JwtFilter;
+import jakarta.servlet.http.HttpServletResponse;
+import lombok.RequiredArgsConstructor;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.http.HttpMethod;
+import org.springframework.http.MediaType;
+import org.springframework.security.config.annotation.method.configuration.EnableMethodSecurity;
+import org.springframework.security.config.annotation.web.builders.HttpSecurity;
+import org.springframework.security.config.annotation.web.configurers.AbstractHttpConfigurer;
+import org.springframework.security.config.http.SessionCreationPolicy;
+import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
+import org.springframework.security.crypto.password.PasswordEncoder;
+import org.springframework.security.web.AuthenticationEntryPoint;
+import org.springframework.security.web.SecurityFilterChain;
+import org.springframework.security.web.access.AccessDeniedHandler;
+import org.springframework.security.web.authentication.UsernamePasswordAuthenticationFilter;
+
+// FAZ 2 - DİLİM 3: Gerçek güvenlik. Rol bazlı endpoint koruma + JWT filter zincirde.
+@Configuration
+@RequiredArgsConstructor
+@EnableMethodSecurity
+public class SecurityConfig {
+
+    private final JwtFilter jwtFilter;
+
+    @Bean
+    public PasswordEncoder passwordEncoder() {
+        return new BCryptPasswordEncoder();
+    }
+
+    @Bean
+    public AuthenticationEntryPoint authenticationEntryPoint(ObjectMapper mapper) {
+        return (req, res, ex) -> {
+            res.setStatus(HttpServletResponse.SC_UNAUTHORIZED);
+            res.setContentType(MediaType.APPLICATION_JSON_VALUE);
+            res.setCharacterEncoding("UTF-8");
+
+            res.getWriter().write(mapper.writeValueAsString(
+                    ErrorResponse.of(401, "Giriş yapmanız gerekiyor")
+            ));
+        };
+    }
+
+    @Bean
+    public AccessDeniedHandler accessDeniedHandler(ObjectMapper mapper) {
+        return (req, res, ex) -> {
+            res.setStatus(HttpServletResponse.SC_FORBIDDEN);
+            res.setContentType(MediaType.APPLICATION_JSON_VALUE);
+            res.setCharacterEncoding("UTF-8");
+
+            res.getWriter().write(mapper.writeValueAsString(
+                    ErrorResponse.of(403, "Bu işlem için yetkiniz yok")
+            ));
+        };
+    }
+
+    @Bean
+    public SecurityFilterChain securityFilterChain(
+            HttpSecurity http,
+            AuthenticationEntryPoint authEntryPoint,
+            AccessDeniedHandler accessDeniedHandler
+    ) throws Exception {
+
+        http
+            .csrf(AbstractHttpConfigurer::disable)
+            .sessionManagement(s -> s.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
+            .formLogin(AbstractHttpConfigurer::disable)
+            .httpBasic(AbstractHttpConfigurer::disable)
+
+            .exceptionHandling(ex -> ex
+                .authenticationEntryPoint(authEntryPoint)
+                .accessDeniedHandler(accessDeniedHandler)
+            )
+
+            .authorizeHttpRequests(auth -> auth
+
+                // ============ HERKESE AÇIK ============
+                .requestMatchers("/api/auth/**").permitAll()
+                .requestMatchers(HttpMethod.GET, "/api/businesses/**").permitAll()
+                .requestMatchers(HttpMethod.GET, "/api/categories/**").permitAll()
+                .requestMatchers(HttpMethod.GET, "/api/cities/**").permitAll()
+                .requestMatchers(HttpMethod.GET, "/api/availability/**").permitAll()
+                .requestMatchers(HttpMethod.GET, "/api/media/**").permitAll()
+                .requestMatchers(HttpMethod.GET, "/api/prices/**").permitAll()
+                .requestMatchers(HttpMethod.GET, "/api/service-types/**").permitAll()
+                .requestMatchers("/uploads/**").permitAll()
+                .requestMatchers("/error").permitAll()
+                .requestMatchers("/swagger-ui/**", "/v3/api-docs/**").permitAll()
+
+                // ============ SADECE ADMIN ============
+                .requestMatchers("/api/admin/**").hasRole("ADMIN")
+                .requestMatchers(HttpMethod.POST, "/api/businesses").hasRole("ADMIN")
+                .requestMatchers(HttpMethod.DELETE, "/api/businesses/**").hasRole("ADMIN")
+                .requestMatchers(HttpMethod.PATCH, "/api/businesses/**").hasRole("ADMIN")
+
+                // ============ ADMIN VEYA VENDOR ============
+                .requestMatchers("/api/media/upload").hasAnyRole("ADMIN", "VENDOR")
+                .requestMatchers(HttpMethod.DELETE, "/api/media/**").hasAnyRole("ADMIN", "VENDOR")
+                .requestMatchers(HttpMethod.PUT, "/api/businesses/**").hasAnyRole("ADMIN", "VENDOR")
+                .requestMatchers(HttpMethod.PUT, "/api/availability/**").hasAnyRole("ADMIN", "VENDOR")
+                .requestMatchers(HttpMethod.PUT, "/api/prices/**").hasAnyRole("ADMIN", "VENDOR")
+                .requestMatchers(HttpMethod.POST, "/api/service-types/**").hasAnyRole("ADMIN", "VENDOR")
+                .requestMatchers(HttpMethod.PUT, "/api/service-types/**").hasAnyRole("ADMIN", "VENDOR")
+                .requestMatchers(HttpMethod.DELETE, "/api/service-types/**").hasAnyRole("ADMIN", "VENDOR")
+
+                // ============ SADECE VENDOR ============
+                .requestMatchers("/api/vendor/**").hasRole("VENDOR")
+
+                // ============ KALAN HER ŞEY ============
+                .anyRequest().authenticated()
+            )
+
+            .addFilterBefore(jwtFilter, UsernamePasswordAuthenticationFilter.class);
+
+        return http.build();
+    }
+}
+
+
+====================================================
+FILE: backend\src\main\java\com\platform\repository\BusinessRepository.java
+====================================================
+
+package com.platform.repository;
+
+import com.platform.entity.Business;
+import com.platform.entity.Category;
+import com.platform.entity.City;
+import com.platform.enums.BusinessStatus;
+import org.springframework.data.domain.Page;
+import org.springframework.data.domain.Pageable;
+import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.stereotype.Repository;
+
+import java.util.Collection;
+import java.util.List;
+
+@Repository
+public interface BusinessRepository extends JpaRepository<Business, Long> {
+
+    // ─── Tek statusa göre (eski metotlar) ───────────────────────
+
+    Page<Business> findByStatus(BusinessStatus status, Pageable pageable);
+
+    Page<Business> findByCategoryAndStatus(
+            Category category, BusinessStatus status, Pageable pageable);
+
+    Page<Business> findByCategoryAndCityAndStatus(
+            Category category, City city, BusinessStatus status, Pageable pageable);
+
+    List<Business> findByStatusOrderByUpdatedAtDesc(BusinessStatus status);
+
+    long countByStatus(BusinessStatus status);
+
+    // ─── Çoklu statusa göre (public listelerde ACTIVE+FEATURED için) ───
+
+    Page<Business> findByStatusIn(
+            Collection<BusinessStatus> statuses, Pageable pageable);
+
+    Page<Business> findByCategoryAndStatusIn(
+            Category category, Collection<BusinessStatus> statuses, Pageable pageable);
+
+    Page<Business> findByCategoryAndCityAndStatusIn(
+            Category category, City city, Collection<BusinessStatus> statuses, Pageable pageable);
+
+    // ─── Şehir/ilçe yönetimi için (YENİ) ───
+
+    // CityService.delete() bu kontrolü kullanıyor:
+    // Bir city'ye bağlı kaç işletme var → varsa silmeyi engelle
+    long countByCityId(Long cityId);
+}
+
+
+====================================================
+FILE: dugun-frontend\src\pages\BusinessDetailPage.jsx
+====================================================
+
+import { useEffect, useState } from 'react';
+import { useParams, useNavigate, Link } from 'react-router-dom';
+import { ChevronLeft, MapPin, Phone, Calendar, Star, Tag, Clock, ImageOff } from 'lucide-react';
+import { businessService } from '../services/businessService';
+import { getCategoryByType } from '../utils/constants';
+import { formatPriceRange, resolveMediaUrl, formatRelative } from '../utils/formatters';
+import { buildWhatsAppLink, buildTelLink, formatPhoneDisplay } from '../utils/whatsappHelper';
+import MediaGallery from '../components/business/MediaGallery';
+import AvailabilityBadge from '../components/business/AvailabilityBadge';
+import PriceTable from '../components/business/PriceTable';
+import WhatsAppButton from '../components/business/WhatsAppButton';
+import LoadingSpinner from '../components/common/LoadingSpinner';
+import { extractError } from '../services/api';
+
+export default function BusinessDetailPage() {
+  const { id } = useParams();
+  const navigate = useNavigate();
+  const [business, setBusiness] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+
+  useEffect(() => {
+    setLoading(true);
+    setError('');
+    businessService.getById(id)
+      .then(setBusiness)
+      .catch((err) => setError(extractError(err)))
+      .finally(() => setLoading(false));
+  }, [id]);
+
+  if (loading) {
+    return (
+      <div className="min-h-[60vh] flex justify-center items-center">
+        <LoadingSpinner />
+      </div>
+    );
+  }
+
+  if (error || !business) {
+    return (
+      <div className="container-x py-20 text-center px-4">
+        <h1 className="h-display text-3xl text-maroon-900 mb-3">İşletme bulunamadı</h1>
+        <p className="text-maroon-700/70 mb-6">{error || 'Bu işletme yayında değil veya silinmiş.'}</p>
+        <button onClick={() => navigate(-1)} className="btn-primary">
+          <ChevronLeft size={18} /> Geri Dön
+        </button>
+      </div>
+    );
+  }
+
+  const cat = getCategoryByType(business.category);
+  const whatsappLink = buildWhatsAppLink(business.whatsapp || business.phone, business.name);
+  const telLink = buildTelLink(business.phone || business.whatsapp);
+  const isVideoPriority = business.category === 'ARTIST' || business.category === 'PHOTOGRAPHER';
+
+  return (
+    <div className="bg-cream-100 pb-24 md:pb-0">
+      {/* Hero header */}
+      <section className="relative bg-gradient-to-br from-maroon-900 via-terra-700 to-terra-500 text-cream-50 overflow-hidden">
+        <div className="absolute inset-0 opacity-[0.04] bg-kilim" />
+        <div className="absolute -top-32 -right-20 w-96 h-96 bg-saffron-500/20 rounded-full blur-3xl" />
+
+        <div className="container-x px-4 sm:px-6 lg:px-12 py-8 md:py-12 relative">
+          <button
+            onClick={() => navigate(-1)}
+            className="inline-flex items-center gap-1 text-sm text-cream-50/70 hover:text-cream-50 mb-6 transition-colors"
+          >
+            <ChevronLeft size={16} /> Geri
+          </button>
+
+          <div className="grid md:grid-cols-[1fr_auto] gap-6 md:gap-12 items-end">
+            <div>
+              <div className="flex flex-wrap items-center gap-2 mb-4">
+                <span className="badge bg-cream-50/15 backdrop-blur-sm text-cream-50 border border-cream-50/20">
+                  <Tag size={12} />
+                  {cat?.label || business.category}
+                </span>
+                {business.status === 'FEATURED' && (
+                  <span className="badge bg-saffron-500 text-maroon-900">
+                    <Star size={12} fill="currentColor" /> Öne Çıkan
+                  </span>
+                )}
+                {business.availability?.status && (
+                  <AvailabilityBadge status={business.availability.status} size="md" />
+                )}
+              </div>
+
+              <h1 className="h-display text-4xl md:text-6xl leading-[1.05] mb-3 text-balance">
+                {business.name}
+              </h1>
+
+              <div className="flex flex-wrap items-center gap-x-5 gap-y-2 text-cream-100/85">
+                <span className="inline-flex items-center gap-1.5">
+                  <MapPin size={16} className="text-saffron-400" />
+                  {business.cityName}
+                  {business.district && business.district !== 'Merkez' && ` · ${business.district}`}
+                </span>
+                {business.availability?.lastUpdated && (
+                  <span className="inline-flex items-center gap-1.5 text-xs">
+                    <Clock size={14} />
+                    {formatRelative(business.availability.lastUpdated)}
+                  </span>
+                )}
+              </div>
+            </div>
+
+            <div className="hidden md:flex flex-col items-end gap-3">
+              <p className="text-xs uppercase tracking-[0.2em] text-cream-100/60">Fiyat Aralığı</p>
+              <p className="font-display text-3xl text-saffron-300 font-medium">
+                {formatPriceRange(business.minPrice, business.maxPrice)}
+              </p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {/* Body */}
+      <section className="container-x px-4 sm:px-6 lg:px-12 py-10 md:py-16">
+        <div className="grid lg:grid-cols-[1fr_360px] gap-10 lg:gap-14">
+          <div className="space-y-12 min-w-0">
+            <div>
+              <h2 className="h-display text-2xl text-maroon-900 mb-4">Hakkında</h2>
+              <p className="text-base md:text-lg text-maroon-800/85 leading-relaxed whitespace-pre-line">
+                {business.description}
+              </p>
+            </div>
+
+            <div>
+              <h2 className="h-display text-2xl text-maroon-900 mb-4">Galeri</h2>
+              <MediaGallery
+                media={business.media || []}
+                priority={isVideoPriority ? 'video' : 'photo'}
+              />
+            </div>
+
+            {business.serviceTypes?.length > 0 && (
+              <div>
+                <h2 className="h-display text-2xl text-maroon-900 mb-4">Hizmetler</h2>
+                <div className="flex flex-wrap gap-2">
+                  {business.serviceTypes.map((s) => (
+                    <span
+                      key={s.id}
+                      className="px-4 py-2 bg-cream-50 border border-cream-300 text-maroon-800 rounded-full text-sm font-medium"
+                    >
+                      {s.name}
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            <div>
+              <h2 className="h-display text-2xl text-maroon-900 mb-4">Fiyatlandırma</h2>
+              <PriceTable priceInfo={business.priceInfo} />
+            </div>
+
+            {business.availability?.busyDates?.length > 0 && (
+              <div>
+                <h2 className="h-display text-2xl text-maroon-900 mb-4">Dolu Günler</h2>
+                <div className="bg-cream-50 rounded-2xl p-5 shadow-soft">
+                  <div className="flex flex-wrap gap-2">
+                    {business.availability.busyDates.slice(0, 20).map((d) => (
+                      <span
+                        key={d}
+                        className="px-3 py-1.5 bg-rose-50 border border-rose-200 text-rose-800 rounded-lg text-sm"
+                      >
+                        <Calendar size={12} className="inline mr-1.5" />
+                        {new Date(d).toLocaleDateString('tr-TR', {
+                          day: 'numeric',
+                          month: 'short',
+                          year: 'numeric',
+                        })}
+                      </span>
+                    ))}
+                    {business.availability.busyDates.length > 20 && (
+                      <span className="px-3 py-1.5 text-sm text-maroon-700/60 italic">
+                        +{business.availability.busyDates.length - 20} daha
+                      </span>
+                    )}
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+
+          <aside className="lg:sticky lg:top-24 lg:self-start space-y-4">
+            <div className="bg-cream-50 rounded-2xl shadow-card p-6 lg:p-7">
+              <p className="text-xs uppercase tracking-[0.2em] font-semibold text-terra-600 mb-2">
+                İletişime Geç
+              </p>
+              <h3 className="h-display text-2xl text-maroon-900 mb-1">Şimdi yaz</h3>
+              <p className="text-sm text-maroon-700/70 mb-5">
+                Aklındaki soruyu sor, fiyatı öğren — direkt {business.name.split(' ').slice(0, 3).join(' ')}.
+              </p>
+
+              <div className="space-y-3">
+                {whatsappLink && (
+                  <WhatsAppButton
+                    phoneNumber={business.whatsapp || business.phone}
+                    businessName={business.name}
+                    fullWidth
+                    size="lg"
+                  />
+                )}
+                {telLink && (
+                  <a href={telLink} className="btn-secondary w-full">
+                    <Phone size={18} />
+                    {formatPhoneDisplay(business.phone)}
+                  </a>
+                )}
+              </div>
+
+              <p className="text-xs text-maroon-700/60 text-center mt-5 italic">
+                Rezervasyon yok · Komisyonsuz iletişim
+              </p>
+            </div>
+
+            <div className="bg-cream-50 rounded-2xl shadow-soft p-6 lg:p-7">
+              <h4 className="h-display text-lg text-maroon-900 mb-4">Hızlı Bilgi</h4>
+              <dl className="space-y-3 text-sm">
+                <div className="flex justify-between gap-3">
+                  <dt className="text-maroon-700/60">Kategori</dt>
+                  <dd className="font-semibold text-maroon-900">{cat?.label}</dd>
+                </div>
+                <div className="flex justify-between gap-3">
+                  <dt className="text-maroon-700/60">Şehir</dt>
+                  <dd className="font-semibold text-maroon-900 text-right">
+                    {business.cityName}
+                    {business.district && business.district !== 'Merkez' && `, ${business.district}`}
+                  </dd>
+                </div>
+                <div className="flex justify-between gap-3">
+                  <dt className="text-maroon-700/60">Fiyat</dt>
+                  <dd className="font-semibold text-terra-700 text-right">
+                    {formatPriceRange(business.minPrice, business.maxPrice)}
+                  </dd>
+                </div>
+                {business.availability?.status && (
+                  <div className="flex justify-between gap-3 items-center">
+                    <dt className="text-maroon-700/60">Müsaitlik</dt>
+                    <dd>
+                      <AvailabilityBadge status={business.availability.status} size="sm" />
+                    </dd>
+                  </div>
+                )}
+              </dl>
+            </div>
+          </aside>
+        </div>
+      </section>
+
+      {whatsappLink && (
+        <div className="lg:hidden fixed bottom-0 left-0 right-0 z-30 bg-cream-50/95 backdrop-blur-md border-t border-cream-300 p-4 safe-bottom shadow-card-hover">
+          <WhatsAppButton
+            phoneNumber={business.whatsapp || business.phone}
+            businessName={business.name}
+            fullWidth
+            size="lg"
+          />
+        </div>
+      )}
+    </div>
+  );
+}
+
+
+====================================================
+FILE: dugun-frontend\src\services\businessService.js
+====================================================
+
+import api from './api';
+
+// Page wrapper'ı normalize et (içerik vs content)
+function normalizePage(data) {
+  if (!data) return { content: [], totalElements: 0, totalPages: 0, currentPage: 0 };
+  return {
+    content: data.içerik ?? data.content ?? [],
+    totalElements: data.toplamöğeler ?? data.totalElements ?? 0,
+    totalPages: data.toplamsayfalar ?? data.totalPages ?? 0,
+    currentPage: data.mevcutsayfa ?? data.currentPage ?? 0,
+    pageSize: data.sayfaboyutu ?? data.pageSize ?? 20,
+    first: data.ilk ?? data.first,
+    last: data.son ?? data.last,
+  };
+}
+
+// Business response'unu normalize et — backend hem Türkçe hem İngilizce field
+// adı kullanmış olabilir. Hepsine karşı defensive davranıyoruz.
+function normalizeBusiness(b) {
+  if (!b) return null;
+  return {
+    ...b,
+    media: b.media ?? b.medya ?? [],
+    serviceTypes: b.serviceTypes ?? b.hizmetTurleri ?? b.hizmetler ?? [],
+    priceInfo: b.priceInfo ?? b.fiyatBilgisi ?? null,
+    availability: b.availability ?? b.musaitlik ?? null,
+    thumbnailUrl: b.thumbnailUrl ?? b.kapakUrl ?? b.kapakGorsel ?? b.thumbnail ?? null,
+    cityName: b.cityName ?? b.sehirAdi ?? b.sehir ?? '',
+    district: b.district ?? b.ilce ?? '',
+    minPrice: b.minPrice ?? b.minFiyat,
+    maxPrice: b.maxPrice ?? b.maxFiyat,
+  };
+}
+
+export const businessService = {
+  list: (params = {}) =>
+    api.get('/businesses', { params }).then(({ data }) => {
+      const page = normalizePage(data);
+      page.content = page.content.map(normalizeBusiness);
+      return page;
+    }),
+
+  getById: (id) =>
+    api.get(`/businesses/${id}`).then(({ data }) => normalizeBusiness(data)),
+
+  getFeatured: () =>
+    api.get('/businesses/featured').then(({ data }) =>
+      (Array.isArray(data) ? data : []).map(normalizeBusiness)
+    ),
+
+  create: (payload) =>
+    api.post('/businesses', payload).then(({ data }) => data),
+
+  update: (id, payload) =>
+    api.put(`/businesses/${id}`, payload).then(({ data }) => data),
+
+  changeStatus: (id, status) =>
+    api.patch(`/businesses/${id}/status`, null, { params: { status } }).then(({ data }) => data),
+
+  delete: (id) =>
+    api.delete(`/businesses/${id}`).then(({ data }) => data),
+};
+
+
+====================================================
+FILE: dugun-frontend\src\services\api.js
+====================================================
+
+import axios from 'axios';
+
+const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:8080';
+
+const api = axios.create({
+  baseURL: `${API_URL}/api`,
+  timeout: 30000,
+  headers: {
+    'Content-Type': 'application/json',
+  },
+});
+
+// İstek interceptor — token varsa ekle
+api.interceptors.request.use(
+  (config) => {
+    const token = localStorage.getItem('token');
+    if (token) {
+      config.headers.Authorization = `Bearer ${token}`;
+    }
+    return config;
+  },
+  (error) => Promise.reject(error)
+);
+
+// Yanıt interceptor — 401 olunca tokenu temizle
+api.interceptors.response.use(
+  (response) => response,
+  (error) => {
+    if (error.response?.status === 401) {
+      // Token expired veya geçersiz — login dışı sayfalardayken temizle
+      const path = window.location.pathname;
+      const isAuthPage = path.includes('/giris') || path.includes('/login');
+      if (!isAuthPage) {
+        localStorage.removeItem('token');
+        localStorage.removeItem('user');
+      }
+    }
+    return Promise.reject(error);
+  }
+);
+
+// Backend'den gelen hata mesajını ayıklayan helper
+export const extractError = (err) => {
+  if (err.response?.data?.message) return err.response.data.message;
+  if (err.response?.data?.field) return `${err.response.data.message} (${err.response.data.field})`;
+  if (err.code === 'ERR_NETWORK') return 'Sunucuya bağlanılamadı. Backend çalışıyor mu?';
+  return err.message || 'Beklenmeyen bir hata oluştu.';
+};
+
+export default api;
+
+
+

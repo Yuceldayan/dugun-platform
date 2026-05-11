@@ -1,0 +1,328 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root {
+    --color-bg:     #FDFBF6;     /* cream-50 */
+    --color-text:   #13110D;     /* ink */
+    --color-accent: #C8425F;     /* rose-500 */
+    --color-gold:   #D4A017;     /* gold-500 */
+    --color-line:   #DDD9CF;     /* stone-200 */
+  }
+
+  *, *::before, *::after {
+    box-sizing: border-box;
+  }
+
+  html {
+    -webkit-text-size-adjust: 100%;
+    -webkit-font-smoothing:   antialiased;
+    -moz-osx-font-smoothing:  grayscale;
+    scroll-behavior:          smooth;
+    text-rendering:           optimizeLegibility;
+  }
+
+  /* Selection */
+  ::selection {
+    background: #C8425F;
+    color:      #FDFBF6;
+  }
+
+  /* Scrollbar */
+  ::-webkit-scrollbar { width: 10px; height: 10px; }
+  ::-webkit-scrollbar-track { background: #FAF6EC; }
+  ::-webkit-scrollbar-thumb {
+    background:    #DDD9CF;
+    border-radius: 6px;
+    border:        2px solid #FAF6EC;
+  }
+  ::-webkit-scrollbar-thumb:hover { background: #C8425F; }
+
+  body {
+    margin:           0;
+    font-family:      'Plus Jakarta Sans', -apple-system, system-ui, sans-serif;
+    background-color: var(--color-bg);
+    color:            var(--color-text);
+    line-height:      1.6;
+    min-height:       100vh;
+    /* Modern atmosfer — yumuşak warm tint üstte */
+    background-image:
+      radial-gradient(ellipse 90% 45% at 50% 0%, rgba(200, 66, 95, 0.05), transparent 65%),
+      radial-gradient(ellipse 60% 30% at 100% 100%, rgba(212, 160, 23, 0.04), transparent 60%);
+    background-attachment: fixed;
+  }
+
+  h1, h2, h3, h4, h5, h6 {
+    font-family:           'Fraunces', Georgia, serif;
+    font-weight:           500;
+    line-height:           1.08;
+    letter-spacing:        -0.025em;
+    color:                 #13110D;
+    font-feature-settings: "ss01", "liga";
+    font-optical-sizing:   auto;
+  }
+
+  /* Italic display variant — vurgu kelimeler için */
+  .display-italic {
+    font-family:           'Fraunces', Georgia, serif;
+    font-style:            italic;
+    font-weight:           400;
+    font-feature-settings: "ss01", "liga", "dlig";
+  }
+
+  button { font-family: inherit; cursor: pointer; }
+  input, textarea, select { font-family: inherit; }
+
+  a { color: inherit; text-decoration: none; }
+
+  /* iOS sticky safe-area */
+  .safe-bottom {
+    padding-bottom: env(safe-area-inset-bottom);
+  }
+
+  /* Modern focus ring */
+  :focus-visible {
+    outline:        2px solid #C8425F;
+    outline-offset: 2px;
+    border-radius:  4px;
+  }
+}
+
+@layer components {
+  /* ───────── Buttons ───────── */
+
+  /* Primary CTA — solid rose, ana aksiyon */
+  .btn-primary {
+    @apply inline-flex items-center justify-center gap-2 px-6 py-3 bg-rose-500 text-cream-50 font-semibold rounded-xl
+           transition-all duration-300 hover:bg-rose-600 active:scale-[0.98]
+           shadow-soft hover:shadow-card disabled:opacity-50 disabled:cursor-not-allowed
+           tracking-tight;
+    min-height: 48px;
+  }
+
+  /* Secondary — outline rose */
+  .btn-secondary {
+    @apply inline-flex items-center justify-center gap-2 px-6 py-3 bg-transparent text-rose-700 font-semibold rounded-xl
+           border border-rose-500/30 transition-all duration-300 hover:bg-rose-50 hover:border-rose-500
+           active:scale-[0.98] tracking-tight;
+    min-height: 48px;
+  }
+
+  /* WhatsApp brand — koruyoruz */
+  .btn-whatsapp {
+    @apply inline-flex items-center justify-center gap-2 px-6 py-3 bg-[#25D366] text-white font-semibold rounded-xl
+           transition-all duration-300 hover:bg-[#1EBE5C] active:scale-[0.98] shadow-soft hover:shadow-card
+           tracking-tight;
+    min-height: 48px;
+  }
+
+  /* Ghost — minimal nav buton */
+  .btn-ghost {
+    @apply inline-flex items-center justify-center gap-2 px-4 py-2 text-stone-700 font-medium rounded-lg
+           transition-colors duration-200 hover:bg-cream-100 hover:text-ink;
+  }
+
+  /* Dark — kontrast aksiyon */
+  .btn-dark {
+    @apply inline-flex items-center justify-center gap-2 px-6 py-3 bg-ink text-cream-50 font-semibold rounded-xl
+           transition-all duration-300 hover:bg-stone-800 active:scale-[0.98] tracking-tight
+           shadow-soft hover:shadow-card;
+    min-height: 48px;
+  }
+
+  /* Gold — premium / featured */
+  .btn-gold {
+    @apply inline-flex items-center justify-center gap-2 px-6 py-3 bg-gold-500 text-stone-900 font-semibold rounded-xl
+           transition-all duration-300 hover:bg-gold-600 hover:text-cream-50 active:scale-[0.98]
+           shadow-soft hover:shadow-glow-gold tracking-tight;
+    min-height: 48px;
+  }
+
+  /* ───────── Form Inputs ───────── */
+
+  .input-field {
+    @apply w-full px-4 py-3 bg-cream-50 border border-stone-200 rounded-xl text-ink
+           placeholder:text-stone-400 transition-all duration-200
+           focus:outline-none focus:border-rose-500 focus:ring-4 focus:ring-rose-100
+           hover:border-stone-300;
+    min-height: 48px;
+  }
+
+  .input-error {
+    @apply border-rose-500 focus:ring-rose-100;
+  }
+
+  /* ───────── Layout ───────── */
+
+  .section-pad {
+    @apply px-4 sm:px-6 lg:px-12 py-14 md:py-20 lg:py-28;
+  }
+
+  .container-x {
+    @apply max-w-7xl mx-auto;
+  }
+
+  .h-display {
+    @apply font-display tracking-tightest;
+  }
+
+  /* ───────── Eyebrow — section üst etiketi ───────── */
+
+  .eyebrow {
+    @apply inline-flex items-center gap-2.5 text-[11px] font-semibold uppercase tracking-widest-2 text-rose-700/85;
+  }
+  .eyebrow::before {
+    content:    '';
+    width:      18px;
+    height:     1px;
+    background: currentColor;
+    opacity:    0.5;
+  }
+  .eyebrow.eyebrow-center::after {
+    content:    '';
+    width:      18px;
+    height:     1px;
+    background: currentColor;
+    opacity:    0.5;
+  }
+
+  /* ───────── Modern divider — kilim yerine sade ───────── */
+
+  .divider {
+    height:     1px;
+    background: linear-gradient(90deg, transparent, rgba(19, 17, 13, 0.10), transparent);
+  }
+
+  .divider-rose {
+    height:     1px;
+    background: linear-gradient(90deg, transparent, rgba(200, 66, 95, 0.30), transparent);
+  }
+
+  /* ───────── Image skeleton shimmer ───────── */
+
+  .img-skeleton {
+    background:      linear-gradient(90deg, #F4ECD9 0%, #FAF6EC 50%, #F4ECD9 100%);
+    background-size: 1000px 100%;
+    animation:       shimmer 2s linear infinite;
+  }
+
+  /* ───────── Cards ───────── */
+
+  .card {
+    @apply bg-cream-50 rounded-2xl shadow-card overflow-hidden transition-all duration-500;
+  }
+  .card-hover {
+    @apply hover:shadow-card-hover hover:-translate-y-1;
+  }
+  .card-flat {
+    @apply bg-cream-50 rounded-2xl border border-stone-200 transition-all duration-300
+           hover:border-rose-300 hover:shadow-soft;
+  }
+  .card-feature {
+    @apply bg-gradient-to-br from-cream-50 to-cream-100 rounded-2xl border border-gold-300/40
+           shadow-card transition-all duration-300 hover:shadow-glow-gold;
+  }
+
+  /* ───────── Badges ───────── */
+
+  .badge {
+    @apply inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold tracking-tight;
+  }
+  .badge-rose  { @apply bg-rose-500 text-cream-50; }
+  .badge-gold  { @apply bg-gold-500 text-stone-900; }
+  .badge-soft  { @apply bg-cream-100 text-stone-700 border border-stone-200; }
+  .badge-dark  { @apply bg-ink text-cream-50; }
+  .badge-sage  { @apply bg-sage-500 text-cream-50; }
+
+  /* ───────── Pills (filter / tag) ───────── */
+
+  .pill {
+    @apply inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full text-sm font-medium
+           bg-cream-50 text-stone-700 border border-stone-200 transition-all duration-200
+           hover:border-rose-400 hover:text-rose-700 hover:bg-rose-50 cursor-pointer;
+    min-height: 36px;
+  }
+  .pill-active {
+    @apply bg-rose-500 text-cream-50 border-rose-500 hover:bg-rose-600 hover:text-cream-50;
+  }
+
+  /* ───────── Chip — small inline tag ───────── */
+
+  .chip {
+    @apply inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md text-xs font-medium
+           bg-stone-100 text-stone-700 border border-stone-200;
+  }
+
+  /* ───────── Link — sade modern link ───────── */
+
+  .link {
+    @apply text-rose-700 font-medium underline decoration-rose-500/30 underline-offset-4
+           transition-colors duration-200 hover:text-rose-600 hover:decoration-rose-500;
+  }
+}
+
+@layer utilities {
+  /* Hide scrollbar */
+  .scrollbar-none {
+    -ms-overflow-style: none;
+    scrollbar-width:    none;
+  }
+  .scrollbar-none::-webkit-scrollbar { display: none; }
+
+  /* Text wrapping */
+  .text-balance { text-wrap: balance; }
+  .text-pretty  { text-wrap: pretty; }
+
+  /* Prose width */
+  .max-prose { max-width: 65ch; }
+
+  /* Snap scroll horizontal */
+  .snap-row       { scroll-snap-type:  x mandatory; }
+  .snap-start-px  { scroll-snap-align: start; }
+
+  /* Sol hizalı accent line — başlıkların altına */
+  .accent-line::after {
+    content:    '';
+    display:    block;
+    width:      48px;
+    height:     2px;
+    background: linear-gradient(90deg, #C8425F, #D4A017);
+    margin-top: 1rem;
+    border-radius: 2px;
+  }
+
+  /* Warm gradient text — vurgu kelimeler */
+  .text-gradient-warm {
+    background:               linear-gradient(135deg, #C8425F 0%, #D4A017 100%);
+    -webkit-background-clip:  text;
+    background-clip:          text;
+    -webkit-text-fill-color:  transparent;
+  }
+
+  .text-gradient-rose {
+    background:               linear-gradient(135deg, #C8425F 0%, #85213D 100%);
+    -webkit-background-clip:  text;
+    background-clip:          text;
+    -webkit-text-fill-color:  transparent;
+  }
+
+  /* Mobile safe-area padding */
+  .pb-safe { padding-bottom: max(1rem, env(safe-area-inset-bottom)); }
+  .pt-safe { padding-top:    max(1rem, env(safe-area-inset-top)); }
+
+  /* Subtle backdrop blur — sticky nav vb. */
+  .backdrop-cream {
+    background: rgba(253, 251, 246, 0.85);
+    backdrop-filter: saturate(180%) blur(12px);
+    -webkit-backdrop-filter: saturate(180%) blur(12px);
+  }
+
+  /* Aspect ratio helpers */
+  .aspect-card     { aspect-ratio: 4 / 5; }
+  .aspect-wide     { aspect-ratio: 16 / 9; }
+  .aspect-portrait { aspect-ratio: 3 / 4; }
+}
+
+/* Modal scroll lock */
+body.no-scroll { overflow: hidden; }

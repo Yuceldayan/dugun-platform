@@ -1,0 +1,1553 @@
+﻿
+========== backend\src\main\java\com\platform\controller\MediaController.java ==========
+package com.platform.controller;
+
+import com.platform.dto.response.MediaResponse;
+import com.platform.entity.Media;
+import com.platform.enums.MediaType;
+import com.platform.service.FileStorageService;
+import com.platform.service.MediaService;
+import jakarta.validation.constraints.Size;
+import lombok.RequiredArgsConstructor;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.http.HttpStatus;
+import org.springframework.security.access.prepost.PreAuthorize;
+import org.springframework.validation.annotation.Validated;
+import org.springframework.web.bind.annotation.*;
+import org.springframework.web.multipart.MultipartFile;
+import org.springframework.web.server.ResponseStatusException;
+
+import java.util.List;
+
+@RestController
+@RequestMapping("/api/media")
+@Validated
+@RequiredArgsConstructor
+public class MediaController {
+
+    private final MediaService mediaService;
+    private final FileStorageService fileStorageService;
+
+    @Value("${app.storage.base-url:http://localhost:8080/uploads}")
+    private String storageBaseUrl;
+
+    @GetMapping("/business/{businessId}")
+    public List<MediaResponse> listByBusiness(@PathVariable Long businessId) {
+        return mediaService.getByBusinessId(businessId).stream()
+                .map(media -> MediaResponse.from(media, buildUrl(media.getUrl())))
+                .toList();
+    }
+
+    @PreAuthorize("hasRole('ADMIN') or @vendorAuth.canEditBusiness(authentication, #businessId)")
+    @PostMapping("/upload")
+    @ResponseStatus(HttpStatus.CREATED)
+    public MediaResponse upload(
+            @RequestParam Long businessId,
+            @RequestParam MediaType type,
+            @RequestParam(required = false) @Size(max = 200) String title,
+            @RequestParam("file") MultipartFile file
+    ) {
+        if (file.isEmpty()) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Dosya boş");
+        }
+
+        validateFile(file, type);
+
+        String filename = fileStorageService.store(file);
+
+        Media media = mediaService.add(businessId, type, filename, title);
+
+        return MediaResponse.from(media, buildUrl(filename));
+    }
+
+    @PreAuthorize("hasRole('ADMIN') or @vendorAuth.canDeleteMedia(authentication, #id)")
+    @DeleteMapping("/{id}")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    public void delete(@PathVariable Long id) {
+        String filename = mediaService.getFilenameById(id);
+
+        fileStorageService.delete(filename);
+        mediaService.delete(id);
+    }
+
+    private void validateFile(MultipartFile file, MediaType type) {
+        long maxSize = type == MediaType.PHOTO
+                ? 5 * 1024 * 1024L
+                : 100 * 1024 * 1024L;
+
+        if (file.getSize() > maxSize) {
+            throw new ResponseStatusException(
+                    HttpStatus.BAD_REQUEST,
+                    type == MediaType.PHOTO
+                            ? "Foto en fazla 5MB olabilir"
+                            : "Video en fazla 100MB olabilir"
+            );
+        }
+
+        String filename = file.getOriginalFilename();
+
+        if (filename == null || filename.isBlank()) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Dosya adı yok");
+        }
+
+        String lower = filename.toLowerCase();
+
+        boolean valid = type == MediaType.PHOTO
+                ? lower.endsWith(".jpg") || lower.endsWith(".jpeg") || lower.endsWith(".png")
+                : lower.endsWith(".mp4") || lower.endsWith(".mov");
+
+        if (!valid) {
+            throw new ResponseStatusException(
+                    HttpStatus.BAD_REQUEST,
+                    type == MediaType.PHOTO
+                            ? "Foto formatı: .jpg / .jpeg / .png"
+                            : "Video formatı: .mp4 / .mov"
+            );
+        }
+    }
+
+    private String buildUrl(String filename) {
+        if (filename == null || filename.isBlank()) {
+            return null;
+        }
+
+        String base = storageBaseUrl.endsWith("/")
+                ? storageBaseUrl
+                : storageBaseUrl + "/";
+
+        return base + filename;
+    }
+}
+
+========== backend\src\main\java\com\platform\service\MediaService.java ==========
+package com.platform.service;
+
+import com.platform.entity.Business;
+import com.platform.entity.Media;
+import com.platform.enums.MediaType;
+import com.platform.repository.BusinessRepository;
+import com.platform.repository.MediaRepository;
+import lombok.RequiredArgsConstructor;
+import org.springframework.http.HttpStatus;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.web.server.ResponseStatusException;
+
+import java.util.List;
+
+/**
+ * Foto/video DB yönetimi.
+ *
+ * Değişiklikler:
+ *  - add() artık url parametresi olarak dosya adını (filename) alıyor, tam URL değil.
+ *  - getFilenameById() eklendi: silme öncesi controller'ın dosya adını alması için.
+ *
+ * Fiziksel depolama bu sınıfın sorumluluğu değil → FileStorageService.
+ */
+@Service
+@RequiredArgsConstructor
+@Transactional(readOnly = true)
+public class MediaService {
+
+    private final MediaRepository mediaRepository;
+    private final BusinessRepository businessRepository;
+
+    // ====== OKUMA ======
+
+    public List<Media> getByBusinessId(Long businessId) {
+        return mediaRepository.findByBusinessIdOrderByDisplayOrderAsc(businessId);
+    }
+
+    public List<Media> getByBusinessIdAndType(Long businessId, MediaType type) {
+        return mediaRepository.findByBusinessIdAndType(businessId, type);
+    }
+
+    // Eksik profil tespiti için — videosu var mı?
+    public long countVideosOf(Long businessId) {
+        return mediaRepository.countByBusinessIdAndType(businessId, MediaType.VIDEO);
+    }
+
+    /**
+     * Silme işleminden ÖNCE fiziksel dosya adını al.
+     * Controller önce bunu çağırır, sonra DB kaydını siler.
+     *
+     * @throws ResponseStatusException 404 — media bulunamazsa
+     */
+    public String getFilenameById(Long mediaId) {
+        return mediaRepository.findById(mediaId)
+                .map(Media::getUrl) // DB'de artık filename tutuluyor
+                .orElseThrow(() -> new ResponseStatusException(
+                        HttpStatus.NOT_FOUND, "Media bulunamadı: id=" + mediaId));
+    }
+
+    // ====== YAZMA ======
+
+    /**
+     * @param filename FileStorageService.store() tarafından döndürülen dosya adı.
+     *                 Örn: "3f2504e0-4f89-11d3-9a0c.jpg"
+     *                 Tam URL değil — URL runtime'da üretilir.
+     */
+    @Transactional
+    public Media add(Long businessId, MediaType type, String filename, String title) {
+        Business business = loadBusiness(businessId);
+
+        Media media = new Media();
+        media.setBusiness(business);
+        media.setType(type);
+        media.setUrl(filename);   // sadece dosya adı
+        media.setTitle(title);
+        media.setDisplayOrder(0);
+
+        return mediaRepository.save(media);
+    }
+
+    @Transactional
+    public void delete(Long mediaId) {
+        Media media = mediaRepository.findById(mediaId)
+                .orElseThrow(() -> new ResponseStatusException(
+                        HttpStatus.NOT_FOUND, "Media bulunamadı: id=" + mediaId));
+        mediaRepository.delete(media);
+    }
+
+    // Galeri sıralamasını güncelle
+    @Transactional
+    public Media updateOrder(Long mediaId, int newOrder) {
+        Media media = mediaRepository.findById(mediaId)
+                .orElseThrow(() -> new ResponseStatusException(
+                        HttpStatus.NOT_FOUND, "Media bulunamadı: id=" + mediaId));
+        media.setDisplayOrder(newOrder);
+        return mediaRepository.save(media);
+    }
+
+    // ====== HELPER ======
+
+    private Business loadBusiness(Long businessId) {
+        return businessRepository.findById(businessId)
+                .orElseThrow(() -> new ResponseStatusException(
+                        HttpStatus.NOT_FOUND, "İşletme bulunamadı: id=" + businessId));
+    }
+}
+
+========== backend\src\main\java\com\platform\service\FileStorageService.java ==========
+package com.platform.service;
+
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.http.HttpStatus;
+import org.springframework.stereotype.Service;
+import org.springframework.web.multipart.MultipartFile;
+import org.springframework.web.server.ResponseStatusException;
+
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.nio.file.StandardCopyOption;
+import java.util.UUID;
+
+/**
+ * Dosya depolama servisi.
+ *
+ * Sorumluluk: fiziksel dosyayı diske yaz / sil. URL üretme bu sınıfın işi değil.
+ * MediaService, dönen filename'i DB'ye kaydeder; URL'i runtime'da base-url + filename
+ * ile oluşturur (domain değişse DB güncellenmez).
+ *
+ * LOCAL DEV  : app.storage.upload-dir=./uploads   (proje kökü, .gitignore'da)
+ * PRODUCTION : app.storage.upload-dir=/var/data/uploads  (named volume / persistent disk)
+ *
+ * Faz 2 notu: Bu sınıfı S3StorageService ile değiştirmek yeterli olacak;
+ *             MediaController ve MediaService'e dokunmaya gerek kalmaz.
+ */
+@Slf4j
+@Service
+public class FileStorageService {
+
+    private final Path storageRoot;
+
+    public FileStorageService(
+            @Value("${app.storage.upload-dir:./uploads}") String uploadDir) {
+
+        this.storageRoot = Paths.get(uploadDir).toAbsolutePath().normalize();
+        init();
+    }
+
+    /**
+     * Uygulaması başladığında klasörü oluştur.
+     * Production'da volume zaten mount edilmiş olur ama güvenli olmak için yine de çalıştırılır.
+     */
+    private void init() {
+        try {
+            Files.createDirectories(storageRoot);
+            log.info("FileStorageService başlatıldı. Depolama dizini: {}", storageRoot);
+        } catch (IOException e) {
+            throw new IllegalStateException(
+                    "Depolama dizini oluşturulamadı: " + storageRoot, e);
+        }
+    }
+
+    /**
+     * Dosyayı diske kaydeder.
+     *
+     * @param file yüklenecek dosya
+     * @return kaydedilen benzersiz dosya adı (örn. "a1b2c3d4-uuid.jpg")
+     *         Bu değer DB'ye yazılır; tam URL MediaController'da üretilir.
+     */
+    public String store(MultipartFile file) {
+        String original = file.getOriginalFilename();
+        if (original == null || original.isBlank()) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Dosya adı boş");
+        }
+
+        // Güvenlik: path traversal saldırısını önle
+        String sanitized = Paths.get(original).getFileName().toString();
+        String ext = extractExtension(sanitized);
+        String uniqueName = UUID.randomUUID() + ext;
+
+        try {
+            Path target = storageRoot.resolve(uniqueName);
+            // REPLACE_EXISTING: teorik UUID çakışmasına karşı güvenli
+            Files.copy(file.getInputStream(), target, StandardCopyOption.REPLACE_EXISTING);
+            log.debug("Dosya kaydedildi: {}", target);
+            return uniqueName; // sadece dosya adı — URL değil
+        } catch (IOException e) {
+            log.error("Dosya kaydedilemedi: {}", uniqueName, e);
+            throw new ResponseStatusException(HttpStatus.INTERNAL_SERVER_ERROR,
+                    "Dosya kaydedilemedi: " + e.getMessage());
+        }
+    }
+
+    /**
+     * Dosyayı diskten siler. Bulunamazsa sessizce geçer (idempotent).
+     *
+     * @param filename DB'de saklanan dosya adı (URL değil)
+     */
+    public void delete(String filename) {
+        if (filename == null || filename.isBlank()) {
+            return;
+        }
+        try {
+            // Güvenlik: path traversal kontrolü
+            Path target = storageRoot.resolve(
+                    Paths.get(filename).getFileName().toString()
+            ).normalize();
+
+            if (!target.startsWith(storageRoot)) {
+                log.warn("Güvenlik ihlali: storageRoot dışı silme denemesi: {}", filename);
+                return;
+            }
+
+            boolean deleted = Files.deleteIfExists(target);
+            if (deleted) {
+                log.debug("Dosya silindi: {}", target);
+            } else {
+                log.warn("Silinecek dosya bulunamadı: {}", target);
+            }
+        } catch (IOException e) {
+            // Silme hatası kritik değil; loglayıp devam et
+            log.error("Dosya silinemedi: {}", filename, e);
+        }
+    }
+
+    // ============================================================
+    // PRIVATE HELPERS
+    // ============================================================
+
+    private String extractExtension(String filename) {
+        int dot = filename.lastIndexOf('.');
+        return (dot > 0 && dot < filename.length() - 1)
+                ? filename.substring(dot).toLowerCase()
+                : "";
+    }
+}
+
+========== backend\src\main\java\com\platform\dto\response\MediaResponse.java ==========
+package com.platform.dto.response;
+
+import com.platform.entity.Media;
+import com.platform.enums.MediaType;
+import lombok.AllArgsConstructor;
+import lombok.Data;
+import lombok.NoArgsConstructor;
+
+@Data
+@NoArgsConstructor
+@AllArgsConstructor
+public class MediaResponse {
+
+    private Long id;
+    private MediaType type;
+    private String url;
+    private String title;
+    private Integer displayOrder;
+
+    public static MediaResponse from(Media media, String fullUrl) {
+        MediaResponse r = new MediaResponse();
+
+        r.setId(media.getId());
+        r.setType(media.getType());
+
+        // Controller tarafından oluşturulan tam public URL
+        r.setUrl(fullUrl);
+
+        r.setTitle(media.getTitle());
+        r.setDisplayOrder(media.getDisplayOrder());
+
+        return r;
+    }
+}
+
+========== backend\src\main\java\com\platform\controller\BusinessController.java ==========
+package com.platform.controller;
+
+import com.platform.dto.request.BusinessCreateRequest;
+import com.platform.dto.request.BusinessUpdateRequest;
+import com.platform.dto.response.AvailabilityResponse;
+import com.platform.dto.response.BusinessDetailResponse;
+import com.platform.dto.response.BusinessResponse;
+import com.platform.dto.response.MediaResponse;
+import com.platform.dto.response.PagedResponse;
+import com.platform.dto.response.PriceInfoResponse;
+import com.platform.dto.response.ServiceTypeResponse;
+import com.platform.entity.Business;
+import com.platform.entity.Category;
+import com.platform.entity.City;
+import com.platform.enums.BusinessStatus;
+import com.platform.enums.CategoryType;
+import com.platform.repository.CategoryRepository;
+import com.platform.repository.CityRepository;
+import com.platform.repository.PriceInfoRepository;
+import com.platform.repository.ServiceTypeRepository;
+import com.platform.service.AvailabilityService;
+import com.platform.service.BusinessService;
+import com.platform.service.MediaService;
+import jakarta.validation.Valid;
+import lombok.RequiredArgsConstructor;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.data.domain.Page;
+import org.springframework.data.domain.Pageable;
+import org.springframework.http.HttpStatus;
+import org.springframework.security.access.prepost.PreAuthorize;
+import org.springframework.web.bind.annotation.*;
+import org.springframework.web.server.ResponseStatusException;
+
+import java.util.List;
+
+@RestController
+@RequestMapping("/api/businesses")
+@RequiredArgsConstructor
+public class BusinessController {
+
+    private final BusinessService businessService;
+    private final MediaService mediaService;
+    private final AvailabilityService availabilityService;
+    private final CategoryRepository categoryRepository;
+    private final CityRepository cityRepository;
+    private final PriceInfoRepository priceInfoRepository;
+    private final ServiceTypeRepository serviceTypeRepository;
+
+    @Value("${app.storage.base-url:http://localhost:8080/uploads}")
+    private String storageBaseUrl;
+
+    @GetMapping
+    public PagedResponse<BusinessResponse> list(
+            @RequestParam(required = false) CategoryType category,
+            @RequestParam(required = false) Long cityId,
+            @RequestParam(required = false, defaultValue = "false") boolean all,
+            Pageable pageable) {
+
+        Page<Business> page;
+
+        if (all) {
+            page = businessService.getAllPaged(pageable);
+        } else if (category != null && cityId != null) {
+            page = businessService.getByCategoryAndCity(category, cityId, pageable);
+        } else if (category != null) {
+            page = businessService.getByCategory(category, pageable);
+        } else {
+            page = businessService.getActive(pageable);
+        }
+
+        return PagedResponse.from(page, BusinessResponse::from);
+    }
+
+    @GetMapping("/featured")
+    public List<BusinessResponse> featured() {
+        return businessService.getFeatured().stream()
+                .map(BusinessResponse::from)
+                .toList();
+    }
+
+    @GetMapping("/{id}")
+    public BusinessDetailResponse detail(@PathVariable Long id) {
+        Business business = businessService.getById(id);
+        BusinessDetailResponse response = BusinessDetailResponse.from(business);
+
+        response.setMedia(
+                mediaService.getByBusinessId(id).stream()
+                        .map(media -> MediaResponse.from(media, buildUrl(media.getUrl())))
+                        .toList()
+        );
+
+        priceInfoRepository.findByBusinessId(id)
+                .map(PriceInfoResponse::from)
+                .ifPresent(response::setPriceInfo);
+
+        response.setAvailability(
+                AvailabilityResponse.from(availabilityService.getOrCreate(id))
+        );
+
+        response.setServiceTypes(
+                serviceTypeRepository.findByBusinessIdOrderByDisplayOrderAsc(id).stream()
+                        .map(ServiceTypeResponse::from)
+                        .toList()
+        );
+
+        return response;
+    }
+
+    @PostMapping
+    @ResponseStatus(HttpStatus.CREATED)
+    public BusinessResponse create(@Valid @RequestBody BusinessCreateRequest request) {
+        Business business = new Business();
+        applyCreate(business, request);
+        return BusinessResponse.from(businessService.save(business));
+    }
+
+    @PreAuthorize("hasRole('ADMIN') or @vendorAuth.canEditBusiness(authentication, #id)")
+    @PutMapping("/{id}")
+    public BusinessResponse update(
+            @PathVariable Long id,
+            @Valid @RequestBody BusinessUpdateRequest request) {
+
+        Business business = businessService.getById(id);
+        applyUpdate(business, request);
+        return BusinessResponse.from(businessService.save(business));
+    }
+
+    @PatchMapping("/{id}/status")
+    public BusinessResponse changeStatus(
+            @PathVariable Long id,
+            @RequestParam BusinessStatus status) {
+
+        return BusinessResponse.from(businessService.changeStatus(id, status));
+    }
+
+    @DeleteMapping("/{id}")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    public void delete(@PathVariable Long id) {
+        businessService.delete(id);
+    }
+
+    private void applyCreate(Business b, BusinessCreateRequest req) {
+        b.setName(req.getName());
+        b.setDescription(req.getDescription());
+        b.setPhone(req.getPhone());
+        b.setWhatsapp(req.getWhatsapp());
+        b.setEmail(req.getEmail());
+        b.setThumbnailUrl(req.getThumbnailUrl());
+        b.setMinPrice(req.getMinPrice());
+        b.setMaxPrice(req.getMaxPrice());
+        b.setCategory(loadCategory(req.getCategory()));
+        b.setCity(loadCity(req.getCityId()));
+    }
+
+    private void applyUpdate(Business b, BusinessUpdateRequest req) {
+        if (req.getName() != null) b.setName(req.getName());
+        if (req.getDescription() != null) b.setDescription(req.getDescription());
+        if (req.getPhone() != null) b.setPhone(req.getPhone());
+        if (req.getWhatsapp() != null) b.setWhatsapp(req.getWhatsapp());
+        if (req.getEmail() != null) b.setEmail(req.getEmail());
+        if (req.getThumbnailUrl() != null) b.setThumbnailUrl(req.getThumbnailUrl());
+        if (req.getMinPrice() != null) b.setMinPrice(req.getMinPrice());
+        if (req.getMaxPrice() != null) b.setMaxPrice(req.getMaxPrice());
+        if (req.getCategory() != null) b.setCategory(loadCategory(req.getCategory()));
+        if (req.getCityId() != null) b.setCity(loadCity(req.getCityId()));
+    }
+
+    private Category loadCategory(CategoryType type) {
+        return categoryRepository.findByType(type)
+                .orElseThrow(() -> new ResponseStatusException(
+                        HttpStatus.NOT_FOUND, "Kategori bulunamadı: " + type
+                ));
+    }
+
+    private City loadCity(Long cityId) {
+        return cityRepository.findById(cityId)
+                .orElseThrow(() -> new ResponseStatusException(
+                        HttpStatus.NOT_FOUND, "Şehir bulunamadı: id=" + cityId
+                ));
+    }
+
+    private String buildUrl(String filename) {
+        if (filename == null || filename.isBlank()) {
+            return null;
+        }
+
+        if (filename.startsWith("http://")
+                || filename.startsWith("https://")
+                || filename.startsWith("/uploads/")) {
+            return filename;
+        }
+
+        String base = storageBaseUrl.endsWith("/")
+                ? storageBaseUrl
+                : storageBaseUrl + "/";
+
+        return base + filename;
+    }
+}
+
+========== backend\src\main\java\com\platform\controller\VendorController.java ==========
+package com.platform.controller;
+
+import com.platform.dto.request.AvailabilityUpdateRequest;
+import com.platform.dto.request.BusinessUpdateRequest;
+import com.platform.dto.response.AvailabilityResponse;
+import com.platform.dto.response.BusinessDetailResponse;
+import com.platform.dto.response.BusinessResponse;
+import com.platform.dto.response.MediaResponse;
+import com.platform.dto.response.ServiceTypeResponse;
+import com.platform.entity.Business;
+import com.platform.entity.User;
+import com.platform.repository.PriceInfoRepository;
+import com.platform.repository.ServiceTypeRepository;
+import com.platform.repository.UserRepository;
+import com.platform.service.AvailabilityService;
+import com.platform.service.BusinessService;
+import com.platform.service.MediaService;
+import jakarta.validation.Valid;
+import lombok.RequiredArgsConstructor;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.http.HttpStatus;
+import org.springframework.security.access.prepost.PreAuthorize;
+import org.springframework.security.core.Authentication;
+import org.springframework.web.bind.annotation.*;
+import org.springframework.web.server.ResponseStatusException;
+
+@RestController
+@RequestMapping("/api/vendor")
+@RequiredArgsConstructor
+@PreAuthorize("hasRole('VENDOR')")
+public class VendorController {
+
+    private final UserRepository userRepository;
+    private final BusinessService businessService;
+    private final MediaService mediaService;
+    private final AvailabilityService availabilityService;
+    private final PriceInfoRepository priceInfoRepository;
+    private final ServiceTypeRepository serviceTypeRepository;
+
+    @Value("${app.storage.base-url:http://localhost:8080/uploads}")
+    private String storageBaseUrl;
+
+    @GetMapping("/me")
+    public BusinessDetailResponse me(Authentication auth) {
+        Business business = ownBusiness(auth);
+        BusinessDetailResponse response = BusinessDetailResponse.from(business);
+
+        response.setMedia(
+                mediaService.getByBusinessId(business.getId()).stream()
+                        .map(media -> MediaResponse.from(media, buildUrl(media.getUrl())))
+                        .toList()
+        );
+
+        priceInfoRepository.findByBusinessId(business.getId())
+                .map(com.platform.dto.response.PriceInfoResponse::from)
+                .ifPresent(response::setPriceInfo);
+
+        response.setAvailability(
+                AvailabilityResponse.from(
+                        availabilityService.getOrCreate(business.getId())
+                )
+        );
+
+        response.setServiceTypes(
+                serviceTypeRepository.findByBusinessIdOrderByDisplayOrderAsc(business.getId())
+                        .stream()
+                        .map(ServiceTypeResponse::from)
+                        .toList()
+        );
+
+        return response;
+    }
+
+    @PutMapping("/me")
+    public BusinessResponse updateMe(
+            Authentication auth,
+            @Valid @RequestBody BusinessUpdateRequest request) {
+
+        Business business = ownBusiness(auth);
+        applyUpdate(business, request);
+        return BusinessResponse.from(businessService.save(business));
+    }
+
+    @PutMapping("/availability")
+    public AvailabilityResponse updateAvailability(
+            Authentication auth,
+            @Valid @RequestBody AvailabilityUpdateRequest request) {
+
+        Long businessId = ownBusiness(auth).getId();
+
+        availabilityService.setStatus(businessId, request.getStatus());
+
+        if (request.getBusyDates() != null) {
+            return AvailabilityResponse.from(
+                    availabilityService.setBusyDates(businessId, request.getBusyDates())
+            );
+        }
+
+        return AvailabilityResponse.from(availabilityService.getOrCreate(businessId));
+    }
+
+    private Business ownBusiness(Authentication auth) {
+        User user = userRepository.findByEmail(auth.getName())
+                .orElseThrow(() -> new ResponseStatusException(
+                        HttpStatus.UNAUTHORIZED, "Kullanıcı bulunamadı"
+                ));
+
+        if (user.getBusinessId() == null) {
+            throw new ResponseStatusException(
+                    HttpStatus.NOT_FOUND,
+                    "Bu vendor henüz bir işletmeye bağlı değil. Yöneticinize başvurun."
+            );
+        }
+
+        return businessService.getById(user.getBusinessId());
+    }
+
+    private void applyUpdate(Business b, BusinessUpdateRequest req) {
+        if (req.getName() != null) b.setName(req.getName());
+        if (req.getDescription() != null) b.setDescription(req.getDescription());
+        if (req.getPhone() != null) b.setPhone(req.getPhone());
+        if (req.getWhatsapp() != null) b.setWhatsapp(req.getWhatsapp());
+        if (req.getEmail() != null) b.setEmail(req.getEmail());
+        if (req.getThumbnailUrl() != null) b.setThumbnailUrl(req.getThumbnailUrl());
+        if (req.getMinPrice() != null) b.setMinPrice(req.getMinPrice());
+        if (req.getMaxPrice() != null) b.setMaxPrice(req.getMaxPrice());
+    }
+
+    private String buildUrl(String filename) {
+        if (filename == null || filename.isBlank()) {
+            return null;
+        }
+
+        if (filename.startsWith("http://")
+                || filename.startsWith("https://")
+                || filename.startsWith("/uploads/")) {
+            return filename;
+        }
+
+        String base = storageBaseUrl.endsWith("/")
+                ? storageBaseUrl
+                : storageBaseUrl + "/";
+
+        return base + filename;
+    }
+}
+
+========== backend\src\main\resources\application.properties ==========
+# ==============================================================
+# DUGUN PLATFORMU - application.properties
+# Geliştirme ortamı için.
+# Production'da application-prod.properties veya env variable'lar devreye girer.
+# ==============================================================
+
+# ---------------- Genel ----------------
+spring.application.name=dugun-platform-backend
+server.port=8080
+
+# ---------------- DataSource (PostgreSQL) ----------------
+spring.datasource.url=jdbc:postgresql://localhost:5433/dugun_platform_db
+spring.datasource.username=postgres
+spring.datasource.password=REDACTED
+spring.datasource.driver-class-name=org.postgresql.Driver
+
+# ---------------- JPA / Hibernate ----------------
+spring.jpa.database-platform=org.hibernate.dialect.PostgreSQLDialect
+spring.jpa.hibernate.ddl-auto=update
+spring.jpa.show-sql=true
+spring.jpa.properties.hibernate.format_sql=true
+
+# ---------------- File Storage ----------------
+app.storage.upload-dir=./uploads
+app.storage.base-url=http://localhost:8080/uploads
+
+# ---------------- File Upload Limits ----------------
+spring.servlet.multipart.enabled=true
+spring.servlet.multipart.max-file-size=100MB
+spring.servlet.multipart.max-request-size=100MB
+spring.servlet.multipart.file-size-threshold=2KB
+
+# ---------------- JWT ----------------
+app.jwt.secret=${JWT_SECRET:DEGISTIRIN_BU_KESINLIKLE_DEMO_SECRET_EN_AZ_32_KARAKTER_OLMALI_2026}
+app.jwt.expiration=86400000
+
+# ---------------- Tomcat ----------------
+server.tomcat.max-swallow-size=100MB
+server.tomcat.connection-timeout=120000
+
+# ---------------- Encoding ----------------
+server.servlet.encoding.charset=UTF-8
+server.servlet.encoding.force=true
+server.servlet.encoding.enabled=true
+spring.datasource.hikari.connection-init-sql=SET client_encoding TO 'UTF8'
+
+# ---------------- Logging ----------------
+logging.level.com.platform=DEBUG
+logging.level.org.hibernate.SQL=DEBUG
+
+========== dugun-frontend\src\pages\admin\AdminBusinessForm.jsx ==========
+import { useEffect, useState } from 'react';
+import { useNavigate, useParams, Link } from 'react-router-dom';
+import { ArrowLeft, AlertCircle, CheckCircle2, Save } from 'lucide-react';
+import { businessService } from '../../services/businessService';
+import { extractError } from '../../services/api';
+import { useCities } from '../../store/CityContext';
+import { CATEGORIES } from '../../utils/constants';
+import AdminLayout from '../../components/admin/AdminLayout';
+import LoadingSpinner from '../../components/common/LoadingSpinner';
+
+export default function AdminBusinessForm() {
+  const { id } = useParams();
+  const isEdit = !!id;
+  const navigate = useNavigate();
+  const { cities, cityNames } = useCities();
+
+  const [form, setForm] = useState({
+    name: '',
+    description: '',
+    phone: '',
+    whatsapp: '',
+    email: '',
+    minPrice: '',
+    maxPrice: '',
+    category: '',
+    cityId: '',
+    cityName: '',
+    thumbnailUrl: '',
+  });
+  const [loading, setLoading] = useState(isEdit);
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState('');
+  const [success, setSuccess] = useState('');
+
+  useEffect(() => {
+    if (isEdit) {
+      businessService.getById(id)
+        .then((b) => {
+          setForm({
+            name: b.name || '',
+            description: b.description || '',
+            phone: b.phone || '',
+            whatsapp: b.whatsapp || '',
+            email: b.email || '',
+            minPrice: b.minPrice || '',
+            maxPrice: b.maxPrice || '',
+            category: b.category || '',
+            cityId: '', // detail response cityId tutmuyor — kullanıcı isterse değiştirir
+            cityName: b.cityName || '',
+            thumbnailUrl: b.thumbnailUrl || '',
+          });
+        })
+        .catch(err => setError(extractError(err)))
+        .finally(() => setLoading(false));
+    }
+  }, [id, isEdit]);
+
+  const update = (k, v) => setForm(f => ({ ...f, [k]: v }));
+
+  const districts = form.cityName ? cities.filter(c => c.name === form.cityName) : [];
+
+  const handleSubmit = async (e) => {
+    e.preventDefault();
+    setError('');
+    setSuccess('');
+    setSubmitting(true);
+
+    try {
+      const payload = {
+        name: form.name,
+        description: form.description,
+        phone: form.phone || null,
+        whatsapp: form.whatsapp || null,
+        email: form.email || null,
+        minPrice: form.minPrice ? Number(form.minPrice) : null,
+        maxPrice: form.maxPrice ? Number(form.maxPrice) : null,
+        category: form.category,
+        thumbnailUrl: form.thumbnailUrl || null,
+      };
+      if (form.cityId) {
+        payload.cityId = Number(form.cityId);
+      }
+
+      if (isEdit) {
+        await businessService.update(id, payload);
+        setSuccess('İşletme güncellendi.');
+      } else {
+        const created = await businessService.create(payload);
+        setSuccess('İşletme oluşturuldu.');
+        setTimeout(() => navigate(`/admin/isletme/${created.id}/duzenle`, { replace: true }), 600);
+      }
+    } catch (err) {
+      setError(extractError(err));
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <AdminLayout
+      title={isEdit ? 'İşletmeyi Düzenle' : 'Yeni İşletme'}
+      subtitle={isEdit ? `ID: ${id}` : 'Yeni bir işletme profili oluştur'}
+      action={
+        <Link to="/admin/isletmeler" className="btn-ghost">
+          <ArrowLeft size={16} /> Listeye Dön
+        </Link>
+      }
+    >
+      {loading ? (
+        <div className="py-20 flex justify-center"><LoadingSpinner /></div>
+      ) : (
+        <form onSubmit={handleSubmit} className="max-w-3xl bg-cream-50 rounded-2xl shadow-soft p-6 md:p-8 space-y-5">
+          {error && (
+            <div className="flex items-start gap-2 p-3 bg-rose-50 text-rose-800 border border-rose-200 rounded-xl text-sm">
+              <AlertCircle size={16} className="mt-0.5 flex-shrink-0" />
+              {error}
+            </div>
+          )}
+          {success && (
+            <div className="flex items-start gap-2 p-3 bg-emerald-50 text-emerald-800 border border-emerald-200 rounded-xl text-sm">
+              <CheckCircle2 size={16} className="mt-0.5 flex-shrink-0" />
+              {success}
+            </div>
+          )}
+
+          <Field label="İşletme Adı" required>
+            <input
+              type="text" required maxLength={100}
+              value={form.name} onChange={(e) => update('name', e.target.value)}
+              className="input-field"
+            />
+          </Field>
+
+          <Field label="Açıklama" required hint="Min 20, max 2000 karakter">
+            <textarea
+              required minLength={20} maxLength={2000} rows={4}
+              value={form.description} onChange={(e) => update('description', e.target.value)}
+              className="input-field resize-none"
+            />
+          </Field>
+
+          <Field label="Kategori" required>
+            <select required value={form.category} onChange={(e) => update('category', e.target.value)} className="input-field">
+              <option value="">Seç</option>
+              {CATEGORIES.map(c => <option key={c.type} value={c.type}>{c.label}</option>)}
+            </select>
+          </Field>
+
+          <div className="grid sm:grid-cols-2 gap-4">
+            <Field label="Şehir">
+              <select
+                value={form.cityName}
+                onChange={(e) => { update('cityName', e.target.value); update('cityId', ''); }}
+                className="input-field"
+              >
+                <option value="">Seç</option>
+                {cityNames.map(c => <option key={c} value={c}>{c}</option>)}
+              </select>
+            </Field>
+
+            {form.cityName && (
+              <Field label="İlçe">
+                <select
+                  value={form.cityId}
+                  onChange={(e) => update('cityId', e.target.value)}
+                  className="input-field"
+                >
+                  <option value="">Değişiklik yok</option>
+                  {districts.map(d => (
+                    <option key={d.id} value={d.id}>{d.district}</option>
+                  ))}
+                </select>
+              </Field>
+            )}
+          </div>
+
+          <div className="grid sm:grid-cols-2 gap-4">
+            <Field label="Telefon">
+              <input
+                type="tel"
+                value={form.phone} onChange={(e) => update('phone', e.target.value)}
+                className="input-field" placeholder="905001112233"
+              />
+            </Field>
+            <Field label="WhatsApp">
+              <input
+                type="tel"
+                value={form.whatsapp} onChange={(e) => update('whatsapp', e.target.value)}
+                className="input-field" placeholder="905001112233"
+              />
+            </Field>
+          </div>
+
+          <Field label="E-posta" hint="Opsiyonel">
+            <input
+              type="email"
+              value={form.email} onChange={(e) => update('email', e.target.value)}
+              className="input-field"
+            />
+          </Field>
+
+          <div className="grid sm:grid-cols-2 gap-4">
+            <Field label="Min Fiyat (₺)">
+              <input
+                type="number" min="0"
+                value={form.minPrice} onChange={(e) => update('minPrice', e.target.value)}
+                className="input-field"
+              />
+            </Field>
+            <Field label="Max Fiyat (₺)">
+              <input
+                type="number" min="0"
+                value={form.maxPrice} onChange={(e) => update('maxPrice', e.target.value)}
+                className="input-field"
+              />
+            </Field>
+          </div>
+
+          <Field label="Thumbnail URL" hint="Yüklenmiş bir medya URL'si">
+            <input
+              type="text"
+              value={form.thumbnailUrl} onChange={(e) => update('thumbnailUrl', e.target.value)}
+              className="input-field" placeholder="/uploads/abc-123.jpg"
+            />
+          </Field>
+
+          <div className="flex flex-col sm:flex-row gap-3 pt-4 border-t border-cream-300">
+            <button type="submit" disabled={submitting} className="btn-primary flex-1">
+              <Save size={18} />
+              {submitting ? 'Kaydediliyor...' : (isEdit ? 'Değişiklikleri Kaydet' : 'İşletmeyi Oluştur')}
+            </button>
+            <Link to="/admin/isletmeler" className="btn-secondary flex-1">İptal</Link>
+          </div>
+        </form>
+      )}
+    </AdminLayout>
+  );
+}
+
+function Field({ label, hint, required, children }) {
+  return (
+    <div>
+      <label className="block text-sm font-semibold text-maroon-900 mb-1.5">
+        {label} {required && <span className="text-terra-500">*</span>}
+        {hint && <span className="ml-2 text-xs font-normal text-maroon-700/50">{hint}</span>}
+      </label>
+      {children}
+    </div>
+  );
+}
+
+
+========== dugun-frontend\src\pages\vendor\VendorMedia.jsx ==========
+import { useEffect, useState, useRef, useCallback } from 'react';
+import { Upload, Trash2, AlertCircle, CheckCircle2, Image as ImageIcon, Video, Loader2, Star, ExternalLink, Camera, Film, X, Eye } from 'lucide-react';
+import { Link } from 'react-router-dom';
+import { vendorService } from '../../services/vendorService';
+import { mediaService } from '../../services/mediaService';
+import { businessService } from '../../services/businessService';
+import VendorLayout from '../../components/vendor/VendorLayout';
+import LoadingSpinner from '../../components/common/LoadingSpinner';
+import { resolveMediaUrl } from '../../utils/formatters';
+import { extractError } from '../../services/api';
+import { useAuth } from '../../store/AuthContext';
+
+export default function VendorMedia() {
+  const { user } = useAuth();
+  const [profile, setProfile] = useState(null);
+  const [media, setMedia] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [uploading, setUploading] = useState(false);
+  const [progress, setProgress] = useState(0);
+  const [error, setError] = useState('');
+  const [success, setSuccess] = useState('');
+  const [activeType, setActiveType] = useState('PHOTO');
+  const [dragOver, setDragOver] = useState(false);
+  const [previewMedia, setPreviewMedia] = useState(null); // {url, type, title}
+  const fileInputRef = useRef(null);
+  const titleRef = useRef(null);
+
+  const businessId = user?.businessId;
+
+  const load = useCallback(async () => {
+    if (!businessId) return;
+    setLoading(true);
+    try {
+      const p = await vendorService.getMe();
+      setProfile(p);
+      // Backend'in field isimlerini hem İngilizce hem Türkçe handle et
+      const items = p.media || p.medya || [];
+      setMedia(items);
+    } catch (err) {
+      setError(extractError(err));
+    } finally {
+      setLoading(false);
+    }
+  }, [businessId]);
+
+  useEffect(() => { load(); }, [load]);
+
+  const performUpload = async (file) => {
+    if (!file) return;
+    setError('');
+    setSuccess('');
+    setUploading(true);
+    setProgress(0);
+
+    try {
+      await mediaService.upload({
+        businessId,
+        type: activeType,
+        title: titleRef.current?.value || null,
+        file,
+      }, (p) => setProgress(p));
+
+      setSuccess(`${activeType === 'PHOTO' ? 'Fotoğraf' : 'Video'} yüklendi! 🎉`);
+      if (fileInputRef.current) fileInputRef.current.value = '';
+      if (titleRef.current) titleRef.current.value = '';
+      await load();
+      setTimeout(() => setSuccess(''), 3500);
+    } catch (err) {
+      setError(extractError(err));
+    } finally {
+      setUploading(false);
+      setProgress(0);
+    }
+  };
+
+  const handleUploadFromInput = (e) => {
+    e.preventDefault();
+    const file = fileInputRef.current?.files?.[0];
+    if (!file) {
+      setError('Önce bir dosya seç.');
+      return;
+    }
+    performUpload(file);
+  };
+
+  const handleDrop = (e) => {
+    e.preventDefault();
+    setDragOver(false);
+    const file = e.dataTransfer.files?.[0];
+    if (!file) return;
+
+    // Tip kontrolü
+    const isImage = file.type.startsWith('image/');
+    const isVideo = file.type.startsWith('video/');
+    if (activeType === 'PHOTO' && !isImage) {
+      setError('Foto sekmesindesin ama sürüklediğin dosya bir görsel değil.');
+      return;
+    }
+    if (activeType === 'VIDEO' && !isVideo) {
+      setError('Video sekmesindesin ama sürüklediğin dosya bir video değil.');
+      return;
+    }
+    performUpload(file);
+  };
+
+  const handleDelete = async (mediaId) => {
+    if (!confirm('Bu medyayı silmek istediğine emin misin?')) return;
+    try {
+      await mediaService.delete(mediaId);
+      await load();
+    } catch (err) {
+      alert(extractError(err));
+    }
+  };
+
+  const handleSetThumbnail = async (mediaUrl) => {
+    try {
+      await businessService.update(businessId, { thumbnailUrl: mediaUrl });
+      setSuccess('Kapak görseli güncellendi! Bu görsel ana sayfada gözükür.');
+      setTimeout(() => setSuccess(''), 3500);
+      await load();
+    } catch (err) {
+      setError(extractError(err));
+    }
+  };
+
+  if (loading) {
+    return <VendorLayout title="Foto & Video"><div className="py-20 flex justify-center"><LoadingSpinner /></div></VendorLayout>;
+  }
+
+  const photos = media.filter(m => (m.type || m.tip) === 'PHOTO');
+  const videos = media.filter(m => (m.type || m.tip) === 'VIDEO');
+
+  return (
+    <VendorLayout
+      title="Foto & Video Galeri"
+      subtitle="Müşterilerin gördüğü ilk şey bu — kaliteli içerikler ekle"
+      action={profile && (
+        <Link
+          to={`/isletme/${profile.id}`}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="btn-secondary"
+        >
+          <Eye size={16} /> Profili Görüntüle
+        </Link>
+      )}
+    >
+      {/* Stats Banner */}
+      <div className="mb-6 p-5 bg-gradient-to-r from-terra-50 to-saffron-50 border border-terra-100 rounded-2xl flex items-start gap-4">
+        <div className="w-12 h-12 rounded-xl bg-terra-500 text-cream-50 flex items-center justify-center flex-shrink-0">
+          <Camera size={22} />
+        </div>
+        <div className="flex-1">
+          <div className="flex flex-wrap items-baseline gap-x-4 gap-y-1">
+            <p className="text-maroon-900">
+              <span className="font-display text-2xl font-medium text-terra-600">{photos.length}</span>
+              <span className="ml-1.5 text-sm text-maroon-700/70">fotoğraf</span>
+            </p>
+            <p className="text-maroon-900">
+              <span className="font-display text-2xl font-medium text-terra-600">{videos.length}</span>
+              <span className="ml-1.5 text-sm text-maroon-700/70">video</span>
+            </p>
+          </div>
+          <p className="text-sm text-maroon-700/70 mt-1">
+            {photos.length === 0 && videos.length === 0
+              ? '👋 Galerini boş bırakma — en az 3-5 kaliteli görsel ekle'
+              : photos.length < 3
+                ? '💡 Daha çok fotoğraf eklemen profil görünürlüğünü artırır'
+                : '✨ Galerin güzel görünüyor!'}
+          </p>
+        </div>
+      </div>
+
+      {/* Alerts */}
+      {error && (
+        <div className="mb-4 flex items-start gap-2 p-3 bg-rose-50 text-rose-800 border border-rose-200 rounded-xl text-sm animate-fade-in">
+          <AlertCircle size={16} className="mt-0.5 flex-shrink-0" />
+          <span className="flex-1">{error}</span>
+          <button onClick={() => setError('')} className="text-rose-400 hover:text-rose-600">
+            <X size={16} />
+          </button>
+        </div>
+      )}
+      {success && (
+        <div className="mb-4 flex items-start gap-2 p-3 bg-emerald-50 text-emerald-800 border border-emerald-200 rounded-xl text-sm animate-fade-in">
+          <CheckCircle2 size={16} className="mt-0.5 flex-shrink-0" />
+          <span>{success}</span>
+        </div>
+      )}
+
+      {/* Upload Card */}
+      <div className="bg-cream-50 rounded-2xl shadow-soft mb-8 overflow-hidden">
+        {/* Type Tabs */}
+        <div className="flex border-b border-cream-200">
+          <button
+            type="button"
+            onClick={() => setActiveType('PHOTO')}
+            className={`flex-1 flex items-center justify-center gap-2 py-4 text-sm font-semibold transition-colors ${
+              activeType === 'PHOTO'
+                ? 'text-terra-600 border-b-2 border-terra-500 -mb-px bg-cream-100/50'
+                : 'text-maroon-700/60 hover:text-maroon-900'
+            }`}
+          >
+            <ImageIcon size={18} /> Fotoğraf Yükle
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveType('VIDEO')}
+            className={`flex-1 flex items-center justify-center gap-2 py-4 text-sm font-semibold transition-colors ${
+              activeType === 'VIDEO'
+                ? 'text-terra-600 border-b-2 border-terra-500 -mb-px bg-cream-100/50'
+                : 'text-maroon-700/60 hover:text-maroon-900'
+            }`}
+          >
+            <Film size={18} /> Video Yükle
+          </button>
+        </div>
+
+        <form onSubmit={handleUploadFromInput} className="p-6 space-y-4">
+          {/* Drag & Drop area */}
+          <label
+            htmlFor="media-file-input"
+            onDragOver={(e) => { e.preventDefault(); setDragOver(true); }}
+            onDragLeave={() => setDragOver(false)}
+            onDrop={handleDrop}
+            className={`relative block border-2 border-dashed rounded-2xl p-8 md:p-12 text-center cursor-pointer transition-all ${
+              dragOver
+                ? 'border-terra-500 bg-terra-50'
+                : 'border-cream-300 hover:border-terra-400 hover:bg-cream-50'
+            } ${uploading ? 'pointer-events-none opacity-60' : ''}`}
+          >
+            <div className="w-16 h-16 mx-auto mb-3 rounded-full bg-cream-100 text-terra-500 flex items-center justify-center">
+              {activeType === 'PHOTO' ? <ImageIcon size={28} /> : <Film size={28} />}
+            </div>
+            <p className="text-base font-semibold text-maroon-900 mb-1">
+              Dosyayı sürükle bırak <span className="text-maroon-700/60 font-normal">veya</span> tıklayıp seç
+            </p>
+            <p className="text-xs text-maroon-700/60">
+              {activeType === 'PHOTO'
+                ? '.jpg, .jpeg, .png · Maksimum 100MB'
+                : '.mp4, .mov · Maksimum 100MB · Önerilen: 720p+'}
+            </p>
+
+            <input
+              id="media-file-input"
+              ref={fileInputRef}
+              type="file"
+              accept={activeType === 'PHOTO' ? 'image/jpeg,image/png,image/jpg' : 'video/mp4,video/quicktime'}
+              required
+              className="absolute inset-0 w-full h-full opacity-0 cursor-pointer"
+              onChange={(e) => {
+                if (e.target.files?.[0]) {
+                  // Auto upload on file select for better UX
+                  performUpload(e.target.files[0]);
+                }
+              }}
+            />
+          </label>
+
+          {/* Title */}
+          <div>
+            <label className="block text-xs font-semibold text-maroon-700 mb-1.5 uppercase tracking-wider">
+              Başlık <span className="font-normal normal-case text-maroon-700/50">(opsiyonel)</span>
+            </label>
+            <input
+              ref={titleRef}
+              type="text"
+              maxLength={200}
+              placeholder="Ör: 2024 Yaz Düğünü, Sahne Performansı..."
+              className="input-field text-sm"
+            />
+          </div>
+
+          {/* Progress */}
+          {uploading && (
+            <div className="space-y-2 p-3 bg-terra-50 rounded-xl">
+              <div className="flex items-center gap-2 text-sm text-maroon-800">
+                <Loader2 className="animate-spin text-terra-600" size={16} />
+                <span>Yükleniyor... <strong>%{progress}</strong></span>
+              </div>
+              <div className="h-2 bg-cream-200 rounded-full overflow-hidden">
+                <div
+                  className="h-full bg-gradient-to-r from-terra-400 to-terra-600 transition-all duration-200"
+                  style={{ width: `${progress}%` }}
+                />
+              </div>
+            </div>
+          )}
+        </form>
+      </div>
+
+      {/* Photos Section */}
+      <Section title="Fotoğraflar" count={photos.length} icon={<ImageIcon size={18} />}>
+        {photos.length === 0 ? (
+          <Empty>
+            <ImageIcon size={32} strokeWidth={1.5} className="mx-auto text-cream-400 mb-3" />
+            <p className="font-semibold text-maroon-900">Henüz fotoğraf eklenmemiş</p>
+            <p className="text-sm text-maroon-700/60 mt-1">İşletmenin görünürlüğü için en az 3-5 fotoğraf yükle</p>
+          </Empty>
+        ) : (
+          <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-3">
+            {photos.map(m => (
+              <PhotoTile
+                key={m.id}
+                media={m}
+                onDelete={() => handleDelete(m.id)}
+                onSetThumbnail={() => handleSetThumbnail(m.url || m.dosyaUrl)}
+                onPreview={() => setPreviewMedia(m)}
+                isThumbnail={profile?.thumbnailUrl === (m.url || m.dosyaUrl)}
+              />
+            ))}
+          </div>
+        )}
+      </Section>
+
+      {/* Videos Section */}
+      <Section title="Videolar" count={videos.length} icon={<Film size={18} />}>
+        {videos.length === 0 ? (
+          <Empty>
+            <Film size={32} strokeWidth={1.5} className="mx-auto text-cream-400 mb-3" />
+            <p className="font-semibold text-maroon-900">Henüz video eklenmemiş</p>
+            <p className="text-sm text-maroon-700/60 mt-1">Sanatçı/fotoğrafçı isen video şart — performansını göster</p>
+          </Empty>
+        ) : (
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+            {videos.map(m => (
+              <VideoTile
+                key={m.id}
+                media={m}
+                onDelete={() => handleDelete(m.id)}
+              />
+            ))}
+          </div>
+        )}
+      </Section>
+
+      {/* Lightbox preview */}
+      {previewMedia && (
+        <div
+          className="fixed inset-0 z-50 bg-maroon-900/95 backdrop-blur-md flex items-center justify-center p-4 animate-fade-in"
+          onClick={() => setPreviewMedia(null)}
+        >
+          <button
+            onClick={() => setPreviewMedia(null)}
+            className="absolute top-4 right-4 w-12 h-12 flex items-center justify-center bg-cream-50/10 hover:bg-cream-50/20 text-cream-50 rounded-full transition-colors"
+          >
+            <X size={24} />
+          </button>
+          <img
+            src={resolveMediaUrl(previewMedia.url || previewMedia.dosyaUrl)}
+            alt={previewMedia.title || 'Önizleme'}
+            className="max-w-full max-h-[90vh] object-contain rounded-xl shadow-card-hover"
+            onClick={(e) => e.stopPropagation()}
+          />
+        </div>
+      )}
+    </VendorLayout>
+  );
+}
+
+function Section({ title, count, icon, children }) {
+  return (
+    <section className="mb-8">
+      <div className="flex items-center gap-2 mb-4">
+        <span className="text-terra-500">{icon}</span>
+        <h2 className="h-display text-xl text-maroon-900">{title}</h2>
+        <span className="px-2 py-0.5 bg-cream-200 text-maroon-700 text-xs font-semibold rounded-full">
+          {count}
+        </span>
+      </div>
+      {children}
+    </section>
+  );
+}
+
+function Empty({ children }) {
+  return (
+    <div className="bg-cream-50 rounded-2xl p-10 text-center border border-dashed border-cream-300">
+      {children}
+    </div>
+  );
+}
+
+function PhotoTile({ media, onDelete, onSetThumbnail, onPreview, isThumbnail }) {
+  return (
+    <div className="relative group aspect-square rounded-xl overflow-hidden bg-cream-200 shadow-soft hover:shadow-card transition-shadow">
+      <img
+        src={resolveMediaUrl(media.url || media.dosyaUrl)}
+        alt={media.title || media.baslik || 'Foto'}
+        className="w-full h-full object-cover transition-transform duration-500 group-hover:scale-105"
+        loading="lazy"
+        onClick={onPreview}
+      />
+
+      {isThumbnail && (
+        <span className="absolute top-2 left-2 inline-flex items-center gap-1 px-2 py-1 bg-saffron-500 text-maroon-900 text-xs font-bold rounded-md shadow-sm">
+          <Star size={10} fill="currentColor" /> KAPAK
+        </span>
+      )}
+
+      {/* Hover overlay */}
+      <div className="absolute inset-0 bg-gradient-to-t from-maroon-900/80 via-maroon-900/0 to-maroon-900/0 opacity-0 group-hover:opacity-100 transition-opacity flex items-end justify-between p-2 gap-1">
+        {!isThumbnail && (
+          <button
+            onClick={(e) => { e.stopPropagation(); onSetThumbnail(); }}
+            className="flex-1 px-2 py-1.5 bg-saffron-500 hover:bg-saffron-400 text-maroon-900 text-xs font-bold rounded-md shadow-sm transition-colors flex items-center justify-center gap-1"
+          >
+            <Star size={11} /> Kapak Yap
+          </button>
+        )}
+        <button
+          onClick={(e) => { e.stopPropagation(); onDelete(); }}
+          className="p-1.5 bg-rose-500 hover:bg-rose-600 text-white rounded-md shadow-sm transition-colors"
+          aria-label="Sil"
+        >
+          <Trash2 size={13} />
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function VideoTile({ media, onDelete }) {
+  return (
+    <div className="relative group rounded-xl overflow-hidden bg-maroon-900 shadow-soft hover:shadow-card transition-shadow">
+      <video
+        src={resolveMediaUrl(media.url || media.dosyaUrl)}
+        controls
+        preload="metadata"
+        className="w-full aspect-video bg-black"
+      />
+      <div className="px-3 py-2 bg-cream-50 flex items-center justify-between gap-2">
+        <p className="text-xs font-medium text-maroon-800 truncate flex-1">
+          {media.title || media.baslik || 'Video'}
+        </p>
+        <button
+          onClick={onDelete}
+          className="p-1.5 text-rose-500 hover:bg-rose-50 rounded-md transition-colors flex-shrink-0"
+          aria-label="Sil"
+        >
+          <Trash2 size={14} />
+        </button>
+      </div>
+    </div>
+  );
+}
+
+========== dugun-frontend\src\services\api.js ==========
+import axios from 'axios';
+
+const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:8080';
+
+const api = axios.create({
+  baseURL: `${API_URL}/api`,
+  timeout: 30000,
+  headers: {
+    'Content-Type': 'application/json',
+  },
+});
+
+// İstek interceptor — token varsa ekle
+api.interceptors.request.use(
+  (config) => {
+    const token = localStorage.getItem('token');
+    if (token) {
+      config.headers.Authorization = `Bearer ${token}`;
+    }
+    return config;
+  },
+  (error) => Promise.reject(error)
+);
+
+// Yanıt interceptor — 401 olunca tokenu temizle
+api.interceptors.response.use(
+  (response) => response,
+  (error) => {
+    if (error.response?.status === 401) {
+      // Token expired veya geçersiz — login dışı sayfalardayken temizle
+      const path = window.location.pathname;
+      const isAuthPage = path.includes('/giris') || path.includes('/login');
+      if (!isAuthPage) {
+        localStorage.removeItem('token');
+        localStorage.removeItem('user');
+      }
+    }
+    return Promise.reject(error);
+  }
+);
+
+// Backend'den gelen hata mesajını ayıklayan helper
+export const extractError = (err) => {
+  if (err.response?.data?.message) return err.response.data.message;
+  if (err.response?.data?.field) return `${err.response.data.message} (${err.response.data.field})`;
+  if (err.code === 'ERR_NETWORK') return 'Sunucuya bağlanılamadı. Backend çalışıyor mu?';
+  return err.message || 'Beklenmeyen bir hata oluştu.';
+};
+
+export default api;
+
+

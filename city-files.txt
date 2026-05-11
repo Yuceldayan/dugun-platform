@@ -1,0 +1,917 @@
+﻿
+========== backend\src\main\java\com\platform\entity\City.java ==========
+package com.platform.entity;
+
+import jakarta.persistence.*;
+import lombok.AllArgsConstructor;
+import lombok.Data;
+import lombok.NoArgsConstructor;
+
+// Şehir tablosu — Van, Hakkari, Şırnak ve ilçeleri
+// Her satır bir (şehir, ilçe) ikilisi: (Van, Merkez), (Van, Başkale), (Hakkari, Yüksekova) ...
+@Entity
+@Table(name = "cities")
+@Data
+@NoArgsConstructor
+@AllArgsConstructor
+public class City {
+
+    @Id
+    @GeneratedValue(strategy = GenerationType.IDENTITY)
+    private Long id;
+
+    @Column(nullable = false, length = 50)
+    private String name;       // "Van", "Hakkari", "Şırnak"
+
+    @Column(nullable = false, length = 50)
+    private String district;   // "Merkez", "Başkale", "Yüksekova" vs.
+
+    @Column(nullable = false)
+    private boolean active = true;
+}
+
+========== backend\src\main\java\com\platform\repository\CityRepository.java ==========
+package com.platform.repository;
+
+import com.platform.entity.City;
+import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.stereotype.Repository;
+
+import java.util.List;
+
+@Repository
+public interface CityRepository extends JpaRepository<City, Long> {
+
+    // Aktif tüm şehir+ilçe satırları (ana sayfada listeleme için)
+    List<City> findByActiveTrue();
+
+    // Belirli bir şehrin tüm ilçeleri (ör. "Van" → Merkez, Başkale, İpekyolu...)
+    List<City> findByNameAndActiveTrue(String name);
+}
+
+========== backend\src\main\java\com\platform\service\CityService.java ==========
+package com.platform.service;
+
+import com.platform.entity.City;
+import com.platform.repository.CityRepository;
+import lombok.RequiredArgsConstructor;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+import java.util.List;
+
+// Şehir/ilçe iş mantığı.
+@Service
+@RequiredArgsConstructor
+@Transactional(readOnly = true)
+public class CityService {
+
+    private final CityRepository cityRepository;
+
+    // Tüm aktif şehir+ilçe kayıtları (Van/Merkez, Van/Başkale, Hakkari/Merkez ...)
+    public List<City> getAllActive() {
+        return cityRepository.findByActiveTrue();
+    }
+
+    // Belirli bir şehrin ilçeleri (cityName = "Van" → Merkez, Başkale, İpekyolu...)
+    public List<City> getDistrictsOf(String cityName) {
+        return cityRepository.findByNameAndActiveTrue(cityName);
+    }
+}
+
+========== backend\src\main\java\com\platform\controller\CityController.java ==========
+package com.platform.controller;
+
+import com.platform.entity.City;
+import com.platform.service.CityService;
+import lombok.RequiredArgsConstructor;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RestController;
+
+import java.util.List;
+
+// Şehir/ilçe endpoint'leri.
+@RestController
+@RequestMapping("/api/cities")
+@RequiredArgsConstructor
+public class CityController {
+
+    private final CityService cityService;
+
+    // GET /api/cities — tüm aktif (şehir, ilçe) kayıtları
+    @GetMapping
+    public List<City> getAll() {
+        return cityService.getAllActive();
+    }
+
+    // GET /api/cities/Van/districts — Van'ın tüm ilçeleri
+    @GetMapping("/{name}/districts")
+    public List<City> getDistricts(@PathVariable String name) {
+        return cityService.getDistrictsOf(name);
+    }
+}
+
+========== backend\src\main\java\com\platform\config\SecurityConfig.java ==========
+package com.platform.config;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.platform.dto.response.ErrorResponse;
+import com.platform.security.JwtFilter;
+import jakarta.servlet.http.HttpServletResponse;
+import lombok.RequiredArgsConstructor;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.http.HttpMethod;
+import org.springframework.http.MediaType;
+import org.springframework.security.config.annotation.method.configuration.EnableMethodSecurity;
+import org.springframework.security.config.annotation.web.builders.HttpSecurity;
+import org.springframework.security.config.annotation.web.configurers.AbstractHttpConfigurer;
+import org.springframework.security.config.http.SessionCreationPolicy;
+import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
+import org.springframework.security.crypto.password.PasswordEncoder;
+import org.springframework.security.web.AuthenticationEntryPoint;
+import org.springframework.security.web.SecurityFilterChain;
+import org.springframework.security.web.access.AccessDeniedHandler;
+import org.springframework.security.web.authentication.UsernamePasswordAuthenticationFilter;
+
+// FAZ 2 - DİLİM 3: Gerçek güvenlik. Rol bazlı endpoint koruma + JWT filter zincirde.
+@Configuration
+@RequiredArgsConstructor
+@EnableMethodSecurity
+public class SecurityConfig {
+
+    private final JwtFilter jwtFilter;
+
+    @Bean
+    public PasswordEncoder passwordEncoder() {
+        return new BCryptPasswordEncoder();
+    }
+
+    @Bean
+    public AuthenticationEntryPoint authenticationEntryPoint(ObjectMapper mapper) {
+        return (req, res, ex) -> {
+            res.setStatus(HttpServletResponse.SC_UNAUTHORIZED);
+            res.setContentType(MediaType.APPLICATION_JSON_VALUE);
+            res.setCharacterEncoding("UTF-8");
+
+            res.getWriter().write(mapper.writeValueAsString(
+                    ErrorResponse.of(401, "Giriş yapmanız gerekiyor")
+            ));
+        };
+    }
+
+    @Bean
+    public AccessDeniedHandler accessDeniedHandler(ObjectMapper mapper) {
+        return (req, res, ex) -> {
+            res.setStatus(HttpServletResponse.SC_FORBIDDEN);
+            res.setContentType(MediaType.APPLICATION_JSON_VALUE);
+            res.setCharacterEncoding("UTF-8");
+
+            res.getWriter().write(mapper.writeValueAsString(
+                    ErrorResponse.of(403, "Bu işlem için yetkiniz yok")
+            ));
+        };
+    }
+
+    @Bean
+    public SecurityFilterChain securityFilterChain(
+            HttpSecurity http,
+            AuthenticationEntryPoint authEntryPoint,
+            AccessDeniedHandler accessDeniedHandler
+    ) throws Exception {
+
+        http
+            .csrf(AbstractHttpConfigurer::disable)
+            .sessionManagement(s -> s.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
+            .formLogin(AbstractHttpConfigurer::disable)
+            .httpBasic(AbstractHttpConfigurer::disable)
+
+            .exceptionHandling(ex -> ex
+                .authenticationEntryPoint(authEntryPoint)
+                .accessDeniedHandler(accessDeniedHandler)
+            )
+
+            .authorizeHttpRequests(auth -> auth
+
+                // ============ HERKESE AÇIK ============
+                .requestMatchers("/api/auth/**").permitAll()
+                .requestMatchers(HttpMethod.GET, "/api/businesses/**").permitAll()
+                .requestMatchers(HttpMethod.GET, "/api/categories/**").permitAll()
+                .requestMatchers(HttpMethod.GET, "/api/cities/**").permitAll()
+                .requestMatchers(HttpMethod.GET, "/api/availability/**").permitAll()
+                .requestMatchers(HttpMethod.GET, "/api/media/**").permitAll()
+                .requestMatchers(HttpMethod.GET, "/api/prices/**").permitAll()
+                .requestMatchers(HttpMethod.GET, "/api/service-types/**").permitAll()
+                .requestMatchers("/uploads/**").permitAll()
+                .requestMatchers("/error").permitAll()
+                .requestMatchers("/swagger-ui/**", "/v3/api-docs/**").permitAll()
+
+                // ============ SADECE ADMIN ============
+                .requestMatchers("/api/admin/**").hasRole("ADMIN")
+                .requestMatchers(HttpMethod.POST, "/api/businesses").hasRole("ADMIN")
+                .requestMatchers(HttpMethod.DELETE, "/api/businesses/**").hasRole("ADMIN")
+                .requestMatchers(HttpMethod.PATCH, "/api/businesses/**").hasRole("ADMIN")
+
+                // ============ ADMIN VEYA VENDOR ============
+                .requestMatchers("/api/media/upload").hasAnyRole("ADMIN", "VENDOR")
+                .requestMatchers(HttpMethod.DELETE, "/api/media/**").hasAnyRole("ADMIN", "VENDOR")
+                .requestMatchers(HttpMethod.PUT, "/api/businesses/**").hasAnyRole("ADMIN", "VENDOR")
+                .requestMatchers(HttpMethod.PUT, "/api/availability/**").hasAnyRole("ADMIN", "VENDOR")
+                .requestMatchers(HttpMethod.PUT, "/api/prices/**").hasAnyRole("ADMIN", "VENDOR")
+                .requestMatchers(HttpMethod.POST, "/api/service-types/**").hasAnyRole("ADMIN", "VENDOR")
+                .requestMatchers(HttpMethod.PUT, "/api/service-types/**").hasAnyRole("ADMIN", "VENDOR")
+                .requestMatchers(HttpMethod.DELETE, "/api/service-types/**").hasAnyRole("ADMIN", "VENDOR")
+
+                // ============ SADECE VENDOR ============
+                .requestMatchers("/api/vendor/**").hasRole("VENDOR")
+
+                // ============ KALAN HER ŞEY ============
+                .anyRequest().authenticated()
+            )
+
+            .addFilterBefore(jwtFilter, UsernamePasswordAuthenticationFilter.class);
+
+        return http.build();
+    }
+}
+
+========== dugun-frontend\src\services\cityService.js ==========
+import api from './api';
+
+export const cityService = {
+  // GET /api/cities
+  list: async () => {
+    const { data } = await api.get('/cities');
+    return data;
+  },
+
+  // GET /api/cities/{name}/districts
+  getDistricts: async (cityName) => {
+    const { data } = await api.get(`/cities/${encodeURIComponent(cityName)}/districts`);
+    return data;
+  },
+};
+
+
+========== dugun-frontend\src\store\CityContext.jsx ==========
+import { createContext, useContext, useState, useEffect } from 'react';
+import { cityService } from '../services/cityService';
+import { categoryService } from '../services/categoryService';
+
+const CityContext = createContext(null);
+
+export const CityProvider = ({ children }) => {
+  const [cities, setCities] = useState([]);     // tüm city kayıtları (her ilçe ayrı satır)
+  const [cityNames, setCityNames] = useState([]); // distinct city names
+  const [categories, setCategories] = useState([]);
+  const [selectedCity, setSelectedCity] = useState(() => {
+    return localStorage.getItem('selectedCity') || '';
+  });
+  const [loaded, setLoaded] = useState(false);
+
+  useEffect(() => {
+    Promise.all([
+      cityService.list().catch(() => []),
+      categoryService.list().catch(() => []),
+    ]).then(([citiesData, categoriesData]) => {
+      setCities(citiesData);
+      setCategories(categoriesData);
+      // Distinct city names
+      const distinct = [...new Set(citiesData.map(c => c.name))];
+      setCityNames(distinct);
+      setLoaded(true);
+    });
+  }, []);
+
+  useEffect(() => {
+    if (selectedCity) {
+      localStorage.setItem('selectedCity', selectedCity);
+    } else {
+      localStorage.removeItem('selectedCity');
+    }
+  }, [selectedCity]);
+
+  // Verilen şehir adına göre Merkez ilçesinin id'sini al (default cityId)
+  const getCityIdByName = (cityName) => {
+    if (!cityName) return null;
+    const merkez = cities.find(c => c.name === cityName && c.district === 'Merkez');
+    if (merkez) return merkez.id;
+    const any = cities.find(c => c.name === cityName);
+    return any?.id || null;
+  };
+
+  const getDistrictsByCity = (cityName) => {
+    return cities.filter(c => c.name === cityName);
+  };
+
+  return (
+    <CityContext.Provider value={{
+      cities, cityNames, categories,
+      selectedCity, setSelectedCity,
+      getCityIdByName, getDistrictsByCity,
+      loaded,
+    }}>
+      {children}
+    </CityContext.Provider>
+  );
+};
+
+export const useCities = () => {
+  const ctx = useContext(CityContext);
+  if (!ctx) throw new Error('useCities must be used within CityProvider');
+  return ctx;
+};
+
+
+========== dugun-frontend\src\components\admin\AdminLayout.jsx ==========
+import { NavLink, Link } from 'react-router-dom';
+import { LayoutDashboard, Users, AlertCircle, Building2, Plus, ChevronLeft } from 'lucide-react';
+
+export default function AdminLayout({ children, title, subtitle, action }) {
+  const links = [
+    { to: '/admin',             icon: LayoutDashboard, label: 'Dashboard' },
+    { to: '/admin/isletmeler',  icon: Building2,       label: 'İşletmeler' },
+    { to: '/admin/eksikler',    icon: AlertCircle,     label: 'Eksik Profiller' },
+    { to: '/admin/vendorlar',   icon: Users,           label: 'Vendorlar' },
+  ];
+
+  return (
+    <div className="min-h-[calc(100vh-5rem)] grid lg:grid-cols-[260px_1fr] bg-cream-100">
+      {/* Sidebar */}
+      <aside className="hidden lg:flex flex-col bg-maroon-900 text-cream-200 p-6">
+        <div className="mb-8">
+          <p className="text-xs uppercase tracking-[0.25em] text-saffron-400 mb-1">Admin</p>
+          <h2 className="font-display text-xl text-cream-50">Kontrol Paneli</h2>
+        </div>
+
+        <nav className="flex-1 space-y-1">
+          {links.map(l => (
+            <NavLink
+              key={l.to}
+              to={l.to}
+              end={l.to === '/admin'}
+              className={({ isActive }) =>
+                `flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium transition-colors ${
+                  isActive
+                    ? 'bg-terra-500 text-cream-50'
+                    : 'text-cream-200/70 hover:bg-maroon-800 hover:text-cream-50'
+                }`
+              }
+            >
+              <l.icon size={18} />
+              {l.label}
+            </NavLink>
+          ))}
+
+          <Link
+            to="/admin/isletme/yeni"
+            className="flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-semibold text-saffron-300 hover:bg-maroon-800 transition-colors mt-4"
+          >
+            <Plus size={18} />
+            Yeni İşletme
+          </Link>
+        </nav>
+
+        <Link
+          to="/"
+          className="flex items-center gap-2 px-3 py-2 text-xs text-cream-200/50 hover:text-cream-200 mt-4"
+        >
+          <ChevronLeft size={14} /> Siteye dön
+        </Link>
+      </aside>
+
+      {/* Main */}
+      <main className="flex-1 min-w-0">
+        {/* Mobile nav tabs */}
+        <div className="lg:hidden bg-maroon-900 px-4 py-3 overflow-x-auto scrollbar-none">
+          <nav className="flex gap-2">
+            {links.map(l => (
+              <NavLink
+                key={l.to}
+                to={l.to}
+                end={l.to === '/admin'}
+                className={({ isActive }) =>
+                  `flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium whitespace-nowrap transition-colors ${
+                    isActive ? 'bg-terra-500 text-cream-50' : 'text-cream-200/70'
+                  }`
+                }
+              >
+                <l.icon size={14} />
+                {l.label}
+              </NavLink>
+            ))}
+          </nav>
+        </div>
+
+        {/* Header */}
+        {(title || action) && (
+          <header className="bg-cream-50 border-b border-cream-300 px-4 sm:px-6 lg:px-10 py-6">
+            <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-4">
+              <div>
+                {title && <h1 className="h-display text-2xl md:text-3xl text-maroon-900">{title}</h1>}
+                {subtitle && <p className="text-sm text-maroon-700/70 mt-1">{subtitle}</p>}
+              </div>
+              {action}
+            </div>
+          </header>
+        )}
+
+        {/* Content */}
+        <div className="p-4 sm:p-6 lg:p-10">
+          {children}
+        </div>
+      </main>
+    </div>
+  );
+}
+
+
+========== dugun-frontend\src\App.jsx ==========
+import { Routes, Route, Navigate } from 'react-router-dom';
+import { Suspense, lazy } from 'react';
+import Navbar from './components/common/Navbar';
+import Footer from './components/common/Footer';
+import LoadingSpinner from './components/common/LoadingSpinner';
+import ProtectedRoute from './components/common/ProtectedRoute';
+import ScrollToTop from './components/common/ScrollToTop';
+
+// Public sayfalar — eager load
+import HomePage from './pages/HomePage';
+import CategoryListPage from './pages/CategoryListPage';
+import BusinessDetailPage from './pages/BusinessDetailPage';
+import AddBusinessPage from './pages/AddBusinessPage';
+import NotFoundPage from './pages/NotFoundPage';
+
+// Auth sayfaları — eager
+import LoginPage from './pages/LoginPage';
+
+// Admin & Vendor — lazy
+const AdminDashboard = lazy(() => import('./pages/admin/AdminDashboard'));
+const AdminBusinessList = lazy(() => import('./pages/admin/AdminBusinessList'));
+const AdminBusinessForm = lazy(() => import('./pages/admin/AdminBusinessForm'));
+const AdminIncomplete = lazy(() => import('./pages/admin/AdminIncomplete'));
+const AdminVendors = lazy(() => import('./pages/admin/AdminVendors'));
+
+const VendorDashboard = lazy(() => import('./pages/vendor/VendorDashboard'));
+const VendorProfile = lazy(() => import('./pages/vendor/VendorProfile'));
+const VendorMedia = lazy(() => import('./pages/vendor/VendorMedia'));
+const VendorAvailability = lazy(() => import('./pages/vendor/VendorAvailability'));
+const VendorPrices = lazy(() => import('./pages/vendor/VendorPrices'));
+const VendorServices = lazy(() => import('./pages/vendor/VendorServices'));
+
+function App() {
+  return (
+    <div className="min-h-screen flex flex-col bg-cream-100">
+      <ScrollToTop />
+      <Navbar />
+
+      <main className="flex-1">
+        <Suspense fallback={<div className="py-32 flex justify-center"><LoadingSpinner /></div>}>
+          <Routes>
+            {/* Public */}
+            <Route path="/" element={<HomePage />} />
+            <Route path="/kategori/:slug" element={<CategoryListPage />} />
+            <Route path="/isletme/:id" element={<BusinessDetailPage />} />
+            <Route path="/isletme-ekle" element={<AddBusinessPage />} />
+            <Route path="/giris" element={<LoginPage />} />
+
+            {/* Admin */}
+            <Route path="/admin" element={
+              <ProtectedRoute role="ADMIN"><AdminDashboard /></ProtectedRoute>
+            } />
+            <Route path="/admin/isletmeler" element={
+              <ProtectedRoute role="ADMIN"><AdminBusinessList /></ProtectedRoute>
+            } />
+            <Route path="/admin/isletme/yeni" element={
+              <ProtectedRoute role="ADMIN"><AdminBusinessForm /></ProtectedRoute>
+            } />
+            <Route path="/admin/isletme/:id/duzenle" element={
+              <ProtectedRoute role="ADMIN"><AdminBusinessForm /></ProtectedRoute>
+            } />
+            <Route path="/admin/eksikler" element={
+              <ProtectedRoute role="ADMIN"><AdminIncomplete /></ProtectedRoute>
+            } />
+            <Route path="/admin/vendorlar" element={
+              <ProtectedRoute role="ADMIN"><AdminVendors /></ProtectedRoute>
+            } />
+
+            {/* Vendor */}
+            <Route path="/panel" element={
+              <ProtectedRoute role="VENDOR"><VendorDashboard /></ProtectedRoute>
+            } />
+            <Route path="/panel/profil" element={
+              <ProtectedRoute role="VENDOR"><VendorProfile /></ProtectedRoute>
+            } />
+            <Route path="/panel/medya" element={
+              <ProtectedRoute role="VENDOR"><VendorMedia /></ProtectedRoute>
+            } />
+            <Route path="/panel/musaitlik" element={
+              <ProtectedRoute role="VENDOR"><VendorAvailability /></ProtectedRoute>
+            } />
+            <Route path="/panel/fiyatlar" element={
+              <ProtectedRoute role="VENDOR"><VendorPrices /></ProtectedRoute>
+            } />
+            <Route path="/panel/hizmetler" element={
+              <ProtectedRoute role="VENDOR"><VendorServices /></ProtectedRoute>
+            } />
+
+            <Route path="*" element={<NotFoundPage />} />
+          </Routes>
+        </Suspense>
+      </main>
+
+      <Footer />
+    </div>
+  );
+}
+
+export default App;
+
+
+========== dugun-frontend\src\pages\admin\AdminDashboard.jsx ==========
+import { useEffect, useState } from 'react';
+import { Link } from 'react-router-dom';
+import { Building2, AlertCircle, Star, Users, TrendingUp, Plus, ArrowRight } from 'lucide-react';
+import { adminService } from '../../services/adminService';
+import AdminLayout from '../../components/admin/AdminLayout';
+import LoadingSpinner from '../../components/common/LoadingSpinner';
+import { extractError } from '../../services/api';
+import { CATEGORIES } from '../../utils/constants';
+
+export default function AdminDashboard() {
+  const [stats, setStats] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+
+  useEffect(() => {
+    adminService.getDashboard()
+      .then(setStats)
+      .catch(err => setError(extractError(err)))
+      .finally(() => setLoading(false));
+  }, []);
+
+  return (
+    <AdminLayout
+      title="Dashboard"
+      subtitle="Platform genel durumu"
+      action={
+        <Link to="/admin/isletme/yeni" className="btn-primary">
+          <Plus size={18} /> Yeni İşletme
+        </Link>
+      }
+    >
+      {loading ? (
+        <div className="py-20 flex justify-center"><LoadingSpinner /></div>
+      ) : error ? (
+        <div className="bg-rose-50 border border-rose-200 rounded-xl p-4 text-rose-800">{error}</div>
+      ) : !stats ? null : (
+        <>
+          {/* Top stats */}
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 mb-8">
+            <StatCard
+              icon={<Building2 className="text-terra-500" />}
+              label="Toplam İşletme"
+              value={stats.totalBusinesses}
+              accent="terra"
+            />
+            <StatCard
+              icon={<TrendingUp className="text-emerald-600" />}
+              label="Aktif"
+              value={stats.activeBusinesses}
+              accent="emerald"
+            />
+            <StatCard
+              icon={<Star className="text-saffron-500" fill="currentColor" />}
+              label="Öne Çıkan"
+              value={stats.featuredBusinesses}
+              accent="saffron"
+            />
+            <StatCard
+              icon={<AlertCircle className="text-rose-500" />}
+              label="Eksik Profil"
+              value={stats.incompleteProfileCount}
+              accent="rose"
+              link="/admin/eksikler"
+            />
+          </div>
+
+          <div className="grid lg:grid-cols-2 gap-6">
+            {/* By category */}
+            <div className="bg-cream-50 rounded-2xl shadow-soft p-6">
+              <h2 className="h-display text-xl text-maroon-900 mb-5">Kategoriye Göre Dağılım</h2>
+              <div className="space-y-3">
+                {CATEGORIES.map(cat => {
+                  const count = stats.businessesByCategory?.[cat.type] || 0;
+                  const percent = stats.totalBusinesses > 0
+                    ? (count / stats.totalBusinesses) * 100
+                    : 0;
+                  return (
+                    <div key={cat.type}>
+                      <div className="flex justify-between mb-1">
+                        <span className="text-sm font-medium text-maroon-800">{cat.label}</span>
+                        <span className="text-sm text-maroon-700/70">{count}</span>
+                      </div>
+                      <div className="h-1.5 bg-cream-200 rounded-full overflow-hidden">
+                        <div
+                          className="h-full bg-terra-500 rounded-full transition-all duration-500"
+                          style={{ width: `${percent}%` }}
+                        />
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* By city */}
+            <div className="bg-cream-50 rounded-2xl shadow-soft p-6">
+              <h2 className="h-display text-xl text-maroon-900 mb-5">Şehre Göre Dağılım</h2>
+              <div className="space-y-3">
+                {Object.entries(stats.businessesByCity || {}).map(([city, count]) => {
+                  const percent = stats.totalBusinesses > 0
+                    ? (count / stats.totalBusinesses) * 100
+                    : 0;
+                  return (
+                    <div key={city}>
+                      <div className="flex justify-between mb-1">
+                        <span className="text-sm font-medium text-maroon-800">{city}</span>
+                        <span className="text-sm text-maroon-700/70">{count}</span>
+                      </div>
+                      <div className="h-1.5 bg-cream-200 rounded-full overflow-hidden">
+                        <div
+                          className="h-full bg-saffron-500 rounded-full transition-all duration-500"
+                          style={{ width: `${percent}%` }}
+                        />
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+
+          {/* Quick actions */}
+          <div className="grid sm:grid-cols-3 gap-4 mt-6">
+            <QuickAction to="/admin/isletmeler" icon={<Building2 />} label="İşletmeleri Yönet" />
+            <QuickAction to="/admin/eksikler" icon={<AlertCircle />} label="Eksikleri Düzelt" badge={stats.incompleteProfileCount} />
+            <QuickAction to="/admin/vendorlar" icon={<Users />} label={`${stats.totalVendors} Vendor`} />
+          </div>
+        </>
+      )}
+    </AdminLayout>
+  );
+}
+
+function StatCard({ icon, label, value, accent, link }) {
+  const content = (
+    <div className="bg-cream-50 rounded-2xl shadow-soft p-5 hover:shadow-card transition-shadow">
+      <div className="flex items-start justify-between mb-3">
+        <div className="w-10 h-10 rounded-xl bg-cream-200 flex items-center justify-center">
+          {icon}
+        </div>
+        {link && <ArrowRight size={16} className="text-maroon-700/40" />}
+      </div>
+      <p className="font-display text-3xl md:text-4xl text-maroon-900 font-medium">{value ?? 0}</p>
+      <p className="text-sm text-maroon-700/70 mt-1">{label}</p>
+    </div>
+  );
+  return link ? <Link to={link}>{content}</Link> : content;
+}
+
+function QuickAction({ to, icon, label, badge }) {
+  return (
+    <Link
+      to={to}
+      className="flex items-center justify-between gap-3 p-5 bg-cream-50 rounded-2xl shadow-soft hover:shadow-card hover:bg-cream-50/80 transition-all group"
+    >
+      <span className="flex items-center gap-3">
+        <span className="text-terra-500">{icon}</span>
+        <span className="font-semibold text-maroon-800">{label}</span>
+      </span>
+      <span className="flex items-center gap-2">
+        {badge != null && badge > 0 && (
+          <span className="badge bg-rose-100 text-rose-800">{badge}</span>
+        )}
+        <ArrowRight size={16} className="text-maroon-700/40 group-hover:translate-x-1 group-hover:text-terra-500 transition-all" />
+      </span>
+    </Link>
+  );
+}
+
+
+========== dugun-frontend\src\pages\admin\AdminBusinessList.jsx ==========
+import { useEffect, useState } from 'react';
+import { Link } from 'react-router-dom';
+import { Plus, Edit, Trash2, Star, Eye, EyeOff, Search } from 'lucide-react';
+import { businessService } from '../../services/businessService';
+import AdminLayout from '../../components/admin/AdminLayout';
+import LoadingSpinner from '../../components/common/LoadingSpinner';
+import { extractError } from '../../services/api';
+import { CATEGORIES, getCategoryByType } from '../../utils/constants';
+import { formatPriceRange } from '../../utils/formatters';
+
+export default function AdminBusinessList() {
+  const [businesses, setBusinesses] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const [filterCategory, setFilterCategory] = useState('');
+  const [search, setSearch] = useState('');
+  const [actioning, setActioning] = useState(null);
+
+  const load = () => {
+    setLoading(true);
+    // Admin tüm işletmeleri görmek istiyor — tüm statusları (?all=true)
+    businessService.list({ all: true, size: 100, sort: 'updatedAt,desc' })
+      .then((data) => setBusinesses(data.content || []))
+      .catch(err => setError(extractError(err)))
+      .finally(() => setLoading(false));
+  };
+
+  useEffect(() => { load(); }, []);
+
+  const handleStatusChange = async (id, status) => {
+    setActioning(id);
+    try {
+      await businessService.changeStatus(id, status);
+      load();
+    } catch (err) {
+      alert(extractError(err));
+    } finally {
+      setActioning(null);
+    }
+  };
+
+  const handleDelete = async (id, name) => {
+    if (!confirm(`"${name}" işletmesini silmek istediğine emin misin? Bu işlem geri alınamaz.`)) return;
+    setActioning(id);
+    try {
+      await businessService.delete(id);
+      load();
+    } catch (err) {
+      alert(extractError(err));
+    } finally {
+      setActioning(null);
+    }
+  };
+
+  const filtered = businesses.filter(b => {
+    if (filterCategory && b.category !== filterCategory) return false;
+    if (search && !b.name.toLowerCase().includes(search.toLowerCase())) return false;
+    return true;
+  });
+
+  return (
+    <AdminLayout
+      title="İşletmeler"
+      subtitle={`Toplam ${businesses.length} işletme`}
+      action={
+        <Link to="/admin/isletme/yeni" className="btn-primary">
+          <Plus size={18} /> Yeni İşletme
+        </Link>
+      }
+    >
+      {/* Filters */}
+      <div className="bg-cream-50 rounded-2xl shadow-soft p-4 mb-6 flex flex-col md:flex-row gap-3">
+        <div className="relative flex-1">
+          <Search size={18} className="absolute left-3.5 top-1/2 -translate-y-1/2 text-maroon-700/40" />
+          <input
+            type="text"
+            placeholder="İsme göre ara..."
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            className="input-field pl-11"
+          />
+        </div>
+        <select
+          value={filterCategory}
+          onChange={(e) => setFilterCategory(e.target.value)}
+          className="input-field md:w-56"
+        >
+          <option value="">Tüm Kategoriler</option>
+          {CATEGORIES.map(c => <option key={c.type} value={c.type}>{c.label}</option>)}
+        </select>
+      </div>
+
+      {loading ? (
+        <div className="py-20 flex justify-center"><LoadingSpinner /></div>
+      ) : error ? (
+        <div className="bg-rose-50 border border-rose-200 rounded-xl p-4 text-rose-800">{error}</div>
+      ) : (
+        <div className="bg-cream-50 rounded-2xl shadow-soft overflow-hidden">
+          <div className="overflow-x-auto">
+            <table className="w-full text-sm">
+              <thead className="bg-cream-100 border-b border-cream-300">
+                <tr>
+                  <th className="px-4 py-3 text-left font-semibold text-maroon-800">İşletme</th>
+                  <th className="px-4 py-3 text-left font-semibold text-maroon-800 hidden md:table-cell">Kategori</th>
+                  <th className="px-4 py-3 text-left font-semibold text-maroon-800 hidden lg:table-cell">Şehir</th>
+                  <th className="px-4 py-3 text-left font-semibold text-maroon-800 hidden lg:table-cell">Fiyat</th>
+                  <th className="px-4 py-3 text-left font-semibold text-maroon-800">Durum</th>
+                  <th className="px-4 py-3 text-right font-semibold text-maroon-800">İşlemler</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-cream-200">
+                {filtered.map(b => {
+                  const cat = getCategoryByType(b.category);
+                  return (
+                    <tr key={b.id} className="hover:bg-cream-100/50">
+                      <td className="px-4 py-3">
+                        <div className="font-semibold text-maroon-900">{b.name}</div>
+                        <div className="text-xs text-maroon-700/60 md:hidden">{cat?.label} · {b.cityName}</div>
+                      </td>
+                      <td className="px-4 py-3 hidden md:table-cell text-maroon-800">{cat?.label}</td>
+                      <td className="px-4 py-3 hidden lg:table-cell text-maroon-800">
+                        {b.cityName}{b.district && b.district !== 'Merkez' ? `, ${b.district}` : ''}
+                      </td>
+                      <td className="px-4 py-3 hidden lg:table-cell text-maroon-800">
+                        {formatPriceRange(b.minPrice, b.maxPrice)}
+                      </td>
+                      <td className="px-4 py-3">
+                        <StatusBadge status={b.status} />
+                      </td>
+                      <td className="px-4 py-3">
+                        <div className="flex items-center justify-end gap-1">
+                          {/* Status quick actions */}
+                          {b.status !== 'FEATURED' && (
+                            <button
+                              onClick={() => handleStatusChange(b.id, 'FEATURED')}
+                              disabled={actioning === b.id}
+                              className="p-2 text-saffron-600 hover:bg-saffron-50 rounded-lg transition-colors"
+                              title="Öne Çıkar"
+                            >
+                              <Star size={16} />
+                            </button>
+                          )}
+                          {b.status === 'PASSIVE' && (
+                            <button
+                              onClick={() => handleStatusChange(b.id, 'ACTIVE')}
+                              disabled={actioning === b.id}
+                              className="p-2 text-emerald-600 hover:bg-emerald-50 rounded-lg transition-colors"
+                              title="Aktif Yap"
+                            >
+                              <Eye size={16} />
+                            </button>
+                          )}
+                          {(b.status === 'ACTIVE' || b.status === 'FEATURED') && (
+                            <button
+                              onClick={() => handleStatusChange(b.id, 'PASSIVE')}
+                              disabled={actioning === b.id}
+                              className="p-2 text-maroon-700/60 hover:bg-cream-200 rounded-lg transition-colors"
+                              title="Pasifleştir"
+                            >
+                              <EyeOff size={16} />
+                            </button>
+                          )}
+                          <Link
+                            to={`/admin/isletme/${b.id}/duzenle`}
+                            className="p-2 text-terra-600 hover:bg-terra-50 rounded-lg transition-colors"
+                            title="Düzenle"
+                          >
+                            <Edit size={16} />
+                          </Link>
+                          <button
+                            onClick={() => handleDelete(b.id, b.name)}
+                            disabled={actioning === b.id}
+                            className="p-2 text-rose-600 hover:bg-rose-50 rounded-lg transition-colors"
+                            title="Sil"
+                          >
+                            <Trash2 size={16} />
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+                {filtered.length === 0 && (
+                  <tr>
+                    <td colSpan={6} className="px-4 py-12 text-center text-maroon-700/60">
+                      İşletme bulunamadı
+                    </td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+    </AdminLayout>
+  );
+}
+
+function StatusBadge({ status }) {
+  const map = {
+    ACTIVE:   { label: 'Aktif',     bg: 'bg-emerald-50', text: 'text-emerald-800' },
+    PASSIVE:  { label: 'Pasif',     bg: 'bg-cream-200',  text: 'text-maroon-700' },
+    FEATURED: { label: 'Öne Çıkan', bg: 'bg-saffron-100', text: 'text-saffron-800' },
+  };
+  const config = map[status] || map.PASSIVE;
+  return (
+    <span className={`badge ${config.bg} ${config.text}`}>
+      {status === 'FEATURED' && <Star size={10} fill="currentColor" />}
+      {config.label}
+    </span>
+  );
+}
+
