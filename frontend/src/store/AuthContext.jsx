@@ -1,83 +1,86 @@
-/**
- * Auth Context — Kimlik doğrulama durumu yönetimi
- * Token, kullanıcı bilgisi ve rol kontrolü için merkezi state
- */
 import { createContext, useContext, useState, useEffect, useCallback } from 'react';
-import { authService } from '../services/api';
+import { authService } from '../services/authService';
 
 const AuthContext = createContext(null);
 
-export function AuthProvider({ children }) {
-  const [user, setUser] = useState(null);
-  const [token, setToken] = useState(() => localStorage.getItem('token'));
-  const [loading, setLoading] = useState(true);
+export const AuthProvider = ({ children }) => {
+  const [user, setUser] = useState(() => {
+    try {
+      const saved = localStorage.getItem('user');
+      return saved ? JSON.parse(saved) : null;
+    } catch { return null; }
+  });
 
-  // Token varsa kullanıcı bilgisini çek
+  const [loading, setLoading] = useState(false);
+
+  // localStorage senkronizasyonu
   useEffect(() => {
-    if (token) {
-      authService.getMe()
-        .then(data => setUser(data))
-        .catch(() => {
-          localStorage.removeItem('token');
-          localStorage.removeItem('user');
-          setToken(null);
-        })
-        .finally(() => setLoading(false));
+    if (user) {
+      localStorage.setItem('user', JSON.stringify(user));
     } else {
+      localStorage.removeItem('user');
+    }
+  }, [user]);
+
+  const login = useCallback(async (email, password) => {
+    setLoading(true);
+    try {
+      const data = await authService.login(email, password);
+      // Backend response: { token, role, email, userId, businessId, expiresIn }
+      localStorage.setItem('token', data.token);
+      const userObj = {
+        userId: data.userId,
+        email: data.email,
+        role: data.role,
+        businessId: data.businessId,
+      };
+      setUser(userObj);
+      return userObj;
+    } finally {
       setLoading(false);
     }
-  }, [token]);
-
-  // Global 401 event dinle
-  useEffect(() => {
-    const handler = () => logout();
-    window.addEventListener('auth:logout', handler);
-    return () => window.removeEventListener('auth:logout', handler);
   }, []);
 
-  const login = useCallback(async (credentials) => {
-    const data = await authService.login(credentials);
-    localStorage.setItem('token', data.token);
-    localStorage.setItem('user', JSON.stringify(data.user));
-    setToken(data.token);
-    setUser(data.user);
-    return data;
-  }, []);
-
-  const register = useCallback(async (formData) => {
-    const data = await authService.register(formData);
-    localStorage.setItem('token', data.token);
-    localStorage.setItem('user', JSON.stringify(data.user));
-    setToken(data.token);
-    setUser(data.user);
-    return data;
+  const register = useCallback(async (payload) => {
+    setLoading(true);
+    try {
+      const data = await authService.register(payload);
+      localStorage.setItem('token', data.token);
+      const userObj = {
+        userId: data.userId,
+        email: data.email,
+        role: data.role,
+        businessId: data.businessId,
+      };
+      setUser(userObj);
+      return userObj;
+    } finally {
+      setLoading(false);
+    }
   }, []);
 
   const logout = useCallback(() => {
-    authService.logout().catch(() => {});
     localStorage.removeItem('token');
     localStorage.removeItem('user');
-    setToken(null);
     setUser(null);
   }, []);
 
-  const isAdmin = user?.rol === 'ADMIN';
-  const isVendor = user?.rol === 'VENDOR' || user?.rol === 'ADMIN';
-  const isLoggedIn = !!token && !!user;
+  const isAdmin = user?.role === 'ADMIN';
+  const isVendor = user?.role === 'VENDOR';
+  const isAuthenticated = !!user;
 
   return (
     <AuthContext.Provider value={{
-      user, token, loading,
-      isLoggedIn, isAdmin, isVendor,
-      login, register, logout,
+      user, loading, login, register, logout,
+      isAdmin, isVendor, isAuthenticated,
     }}>
       {children}
     </AuthContext.Provider>
   );
-}
+};
 
 export const useAuth = () => {
   const ctx = useContext(AuthContext);
-  if (!ctx) throw new Error('useAuth must be used inside AuthProvider');
+  if (!ctx) throw new Error('useAuth must be used within AuthProvider');
   return ctx;
 };
