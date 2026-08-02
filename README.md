@@ -84,3 +84,13 @@ cd backend
 
 The frontend is feature-complete against the intended API; implementing the
 backend is the remaining work.
+
+## My role
+
+**Team project** — three people contributed to this repository, and the commit
+history shows who did what. Most of the commits here are mine.
+
+The frontend went through a rewrite: the first version rendered from a
+`mockData.js` fixture, and it was replaced with the API-backed version you see
+now — eleven resource modules under `services/`, plus the vendor and admin
+panels. The Spring Boot backend is still at the scaffolding stage.
